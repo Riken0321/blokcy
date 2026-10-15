@@ -1,0 +1,27 @@
+{
+  "start_delay": 0.0,
+  "frames": [
+    {
+      "action_name": "双手摊开",
+      "duration": 1.0,
+      "speed": 300,
+      "joint_angles": [
+        510,
+        530,
+        90,
+        540,
+        480,
+        970,
+        720,
+        420,
+        510,
+        500
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": "",
+      "emoji": 3
+    }
+  ]
+}

@@ -1,0 +1,189 @@
+{
+  "start_delay": 1.0,
+  "frames": [
+    {
+      "action_name": "健体操正确 1",
+      "duration": 1.0,
+      "speed": 300,
+      "image_path": "action_groups\\健体操正确.png",
+      "joint_angles": [
+        511,
+        299,
+        481,
+        539,
+        711,
+        757,
+        500,
+        500,
+        500,
+        500
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": "",
+      "emoji": 0
+    },
+    {
+      "action_name": "健体操正确 2",
+      "duration": 1.0,
+      "speed": 300,
+      "image_path": "action_groups\\健体操正确.png",
+      "joint_angles": [
+        511,
+        299,
+        481,
+        539,
+        683,
+        587,
+        500,
+        500,
+        500,
+        500
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": "",
+      "emoji": 0
+    },
+    {
+      "action_name": "健体操正确 3",
+      "duration": 1.0,
+      "speed": 300,
+      "image_path": "action_groups\\健体操正确.png",
+      "joint_angles": [
+        511,
+        299,
+        309,
+        539,
+        711,
+        580,
+        500,
+        500,
+        500,
+        500
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": "",
+      "emoji": 0
+    },
+    {
+      "action_name": "健体操正确 4",
+      "duration": 1.0,
+      "speed": 300,
+      "image_path": "action_groups\\健体操正确.png",
+      "joint_angles": [
+        511,
+        299,
+        481,
+        539,
+        683,
+        587,
+        500,
+        500,
+        500,
+        500
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": "",
+      "emoji": 0
+    },
+    {
+      "action_name": "健体操正确 5",
+      "duration": 1.0,
+      "speed": 300,
+      "image_path": "action_groups\\健体操正确.png",
+      "joint_angles": [
+        511,
+        299,
+        309,
+        539,
+        711,
+        757,
+        500,
+        500,
+        500,
+        500
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": "",
+      "emoji": 0
+    },
+    {
+      "action_name": "健体操正确 6",
+      "duration": 1.0,
+      "speed": 300,
+      "image_path": "action_groups\\健体操正确.png",
+      "joint_angles": [
+        511,
+        299,
+        481,
+        539,
+        683,
+        587,
+        500,
+        500,
+        500,
+        500
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": "",
+      "emoji": 0
+    },
+    {
+      "action_name": "健体操正确 7",
+      "duration": 1.0,
+      "speed": 300,
+      "image_path": "action_groups\\健体操正确.png",
+      "joint_angles": [
+        511,
+        531,
+        309,
+        539,
+        480,
+        757,
+        500,
+        500,
+        500,
+        500
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": "",
+      "emoji": 0
+    },
+    {
+      "action_name": "健体操正确 8",
+      "duration": 1.0,
+      "speed": 300,
+      "image_path": "action_groups\\健体操正确.png",
+      "joint_angles": [
+        511,
+        299,
+        481,
+        539,
+        683,
+        587,
+        500,
+        500,
+        500,
+        500
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": "",
+      "emoji": 0
+    }
+  ]
+}

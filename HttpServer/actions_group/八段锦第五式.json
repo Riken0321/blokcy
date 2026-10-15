@@ -1,0 +1,23 @@
+[
+  {
+    "action_name": "八段锦第五式 1",
+    "duration": 1.5,
+    "image_path": "action_groups\\八段锦第五式.png",
+    "joint_angles": [
+      540,
+      312,
+      458,
+      500,
+      670,
+      597,
+      500,
+      500,
+      500,
+      500
+    ],
+    "switch_data": 1,
+    "sync": false,
+    "type": "motion",
+    "voice": ""
+  }
+]

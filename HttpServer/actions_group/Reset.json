@@ -1,0 +1,26 @@
+{
+  "start_delay": 0.0,
+  "frames": [
+    {
+      "action_name": "Reset",
+      "duration": 1,
+      "image_path": "action_groups\\Reset.png",
+      "joint_angles": [
+        392,
+        534,
+        572,
+        672,
+        453,
+        451,
+        500,
+        602,
+        500,
+        500
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": ""
+    }
+  ]
+}

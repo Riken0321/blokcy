@@ -1,0 +1,110 @@
+{
+  "start_delay": 0.0,
+  "frames": [
+    {
+      "action_name": "初始动作",
+      "duration": 1,
+      "image_path": "action_groups\\初始动作.png",
+      "joint_angles": [
+        513,
+        380,
+        465,
+        505,
+        676,
+        587,
+        745,
+        417,
+        510,
+        591
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": ""
+    },
+    {
+      "action_name": "挥手1",
+      "duration": 1,
+      "image_path": "action_groups\\挥手1.png",
+      "joint_angles": [
+        501,
+        380,
+        223,
+        502,
+        676,
+        583,
+        745,
+        417,
+        511,
+        591
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": ""
+    },
+    {
+      "action_name": "挥手2",
+      "duration": 1,
+      "image_path": "action_groups\\挥手2.png",
+      "joint_angles": [
+        500,
+        414,
+        223,
+        502,
+        676,
+        583,
+        745,
+        417,
+        511,
+        591
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": ""
+    },
+    {
+      "action_name": "挥手3",
+      "duration": 1,
+      "image_path": "action_groups\\挥手3.png",
+      "joint_angles": [
+        501,
+        380,
+        223,
+        502,
+        676,
+        583,
+        745,
+        417,
+        511,
+        591
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": ""
+    },
+    {
+      "action_name": "结束动作",
+      "duration": 1,
+      "image_path": "action_groups\\结束动作.png",
+      "joint_angles": [
+        501,
+        380,
+        223,
+        502,
+        676,
+        583,
+        745,
+        417,
+        511,
+        591
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": ""
+    }
+  ]
+}

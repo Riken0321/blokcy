@@ -1,0 +1,26 @@
+{
+  "start_delay": 0.0,
+  "frames": [
+    {
+      "action_name": "初始",
+      "duration": 1,
+      "image_path": "action_groups\\初始.png",
+      "joint_angles": [
+        481,
+        452,
+        429,
+        505,
+        592,
+        597,
+        745,
+        417,
+        514,
+        591
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": ""
+    }
+  ]
+}

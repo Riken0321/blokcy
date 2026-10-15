@@ -1,0 +1,86 @@
+[
+  {
+    "action_name": "八段锦第七式 1",
+    "duration": 2.0,
+    "image_path": "action_groups\\八段锦第七式.png",
+    "joint_angles": [
+      681,
+      355,
+      449,
+      400,
+      622,
+      655,
+      500,
+      500,
+      500,
+      500
+    ],
+    "switch_data": 1,
+    "sync": false,
+    "type": "motion",
+    "voice": ""
+  },
+  {
+    "action_name": "八段锦第七式 2",
+    "duration": 2.0,
+    "image_path": "action_groups\\八段锦第七式.png",
+    "joint_angles": [
+      681,
+      355,
+      449,
+      639,
+      758,
+      757,
+      500,
+      500,
+      500,
+      500
+    ],
+    "switch_data": 1,
+    "sync": false,
+    "type": "motion",
+    "voice": ""
+  },
+  {
+    "action_name": "八段锦第七式 3",
+    "duration": 2.0,
+    "image_path": "action_groups\\八段锦第七式.png",
+    "joint_angles": [
+      681,
+      355,
+      449,
+      433,
+      629,
+      662,
+      500,
+      500,
+      500,
+      500
+    ],
+    "switch_data": 1,
+    "sync": false,
+    "type": "motion",
+    "voice": ""
+  },
+  {
+    "action_name": "八段锦第七式 4",
+    "duration": 2.0,
+    "image_path": "action_groups\\八段锦第七式.png",
+    "joint_angles": [
+      434,
+      252,
+      309,
+      433,
+      629,
+      662,
+      500,
+      500,
+      500,
+      500
+    ],
+    "switch_data": 1,
+    "sync": false,
+    "type": "motion",
+    "voice": ""
+  }
+]

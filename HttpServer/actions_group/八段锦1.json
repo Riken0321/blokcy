@@ -1,0 +1,26 @@
+{
+  "start_delay": 0.0,
+  "frames": [
+    {
+      "action_name": "动作名",
+      "duration": 1,
+      "image_path": "action_groups\\动作名.png",
+      "joint_angles": [
+        607,
+        306,
+        304,
+        471,
+        713,
+        748,
+        745,
+        417,
+        591,
+        591
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": ""
+    }
+  ]
+}

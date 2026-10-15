@@ -1,0 +1,27 @@
+{
+  "start_delay": 0.0,
+  "frames": [
+    {
+      "action_name": "双手抱胸",
+      "duration": 1.0,
+      "speed": 300,
+      "joint_angles": [
+        770,
+        260,
+        340,
+        280,
+        750,
+        720,
+        720,
+        420,
+        510,
+        500
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": "",
+      "emoji": 2
+    }
+  ]
+}

@@ -1,0 +1,86 @@
+[
+  {
+    "action_name": "八段锦第六式 1",
+    "duration": 1.5,
+    "image_path": "action_groups\\八段锦第六式.png",
+    "joint_angles": [
+      540,
+      312,
+      458,
+      500,
+      670,
+      597,
+      500,
+      500,
+      500,
+      500
+    ],
+    "switch_data": 1,
+    "sync": false,
+    "type": "motion",
+    "voice": ""
+  },
+  {
+    "action_name": "八段锦第六式 2",
+    "duration": 5.0,
+    "image_path": "action_groups\\八段锦第六式.png",
+    "joint_angles": [
+      129,
+      585,
+      537,
+      943,
+      414,
+      465,
+      500,
+      500,
+      500,
+      500
+    ],
+    "switch_data": 1,
+    "sync": false,
+    "type": "motion",
+    "voice": ""
+  },
+  {
+    "action_name": "八段锦第六式 3",
+    "duration": 5.0,
+    "image_path": "action_groups\\八段锦第六式.png",
+    "joint_angles": [
+      681,
+      421,
+      537,
+      400,
+      551,
+      485,
+      500,
+      500,
+      500,
+      500
+    ],
+    "switch_data": 1,
+    "sync": false,
+    "type": "motion",
+    "voice": ""
+  },
+  {
+    "action_name": "八段锦第六式 4",
+    "duration": 5.0,
+    "image_path": "action_groups\\八段锦第六式.png",
+    "joint_angles": [
+      129,
+      559,
+      537,
+      943,
+      386,
+      485,
+      500,
+      500,
+      500,
+      500
+    ],
+    "switch_data": 1,
+    "sync": false,
+    "type": "motion",
+    "voice": ""
+  }
+]

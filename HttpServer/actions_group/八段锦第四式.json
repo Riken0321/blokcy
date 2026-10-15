@@ -1,0 +1,86 @@
+[
+  {
+    "action_name": "八段锦第四式 1",
+    "duration": 1.5,
+    "image_path": "action_groups\\八段锦第四式.png",
+    "joint_angles": [
+      598,
+      312,
+      458,
+      442,
+      670,
+      597,
+      500,
+      500,
+      500,
+      500
+    ],
+    "switch_data": 1,
+    "sync": false,
+    "type": "motion",
+    "voice": ""
+  },
+  {
+    "action_name": "八段锦第四式 2",
+    "duration": 1.5,
+    "image_path": "action_groups\\八段锦第四式.png",
+    "joint_angles": [
+      389,
+      337,
+      458,
+      657,
+      643,
+      597,
+      500,
+      500,
+      500,
+      500
+    ],
+    "switch_data": 1,
+    "sync": false,
+    "type": "motion",
+    "voice": ""
+  },
+  {
+    "action_name": "八段锦第四式 3",
+    "duration": 1.5,
+    "image_path": "action_groups\\八段锦第四式.png",
+    "joint_angles": [
+      591,
+      337,
+      458,
+      457,
+      643,
+      597,
+      500,
+      500,
+      500,
+      500
+    ],
+    "switch_data": 1,
+    "sync": false,
+    "type": "motion",
+    "voice": ""
+  },
+  {
+    "action_name": "八段锦第四式 4",
+    "duration": 1.5,
+    "image_path": "action_groups\\八段锦第四式.png",
+    "joint_angles": [
+      398,
+      337,
+      458,
+      657,
+      643,
+      597,
+      500,
+      500,
+      500,
+      500
+    ],
+    "switch_data": 1,
+    "sync": false,
+    "type": "motion",
+    "voice": ""
+  }
+]

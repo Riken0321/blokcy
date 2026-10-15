@@ -1,0 +1,26 @@
+{
+  "start_delay": 0.0,
+  "frames": [
+    {
+      "action_name": "招式一.1",
+      "duration": 1,
+      "image_path": "action_groups\\招式一.1.png",
+      "joint_angles": [
+        636,
+        230,
+        353,
+        476,
+        760,
+        659,
+        518,
+        1000,
+        591,
+        591
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": ""
+    }
+  ]
+}

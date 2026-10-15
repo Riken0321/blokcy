@@ -1,0 +1,143 @@
+{
+  "start_delay": 0.0,
+  "frames": [
+    {
+      "action_name": "健体操 1",
+      "duration": 1.0,
+      "speed": 300,
+      "image_path": "action_groups\\健体操.png",
+      "joint_angles": [
+        510,
+        300,
+        480,
+        540,
+        710,
+        860,
+        720,
+        420,
+        510,
+        500
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": "",
+      "emoji": 6
+    },
+    {
+      "action_name": "健体操 2",
+      "duration": 1.0,
+      "speed": 300,
+      "image_path": "action_groups\\健体操.png",
+      "joint_angles": [
+        510,
+        300,
+        200,
+        540,
+        710,
+        580,
+        720,
+        420,
+        510,
+        500
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": "",
+      "emoji": 6
+    },
+    {
+      "action_name": "健体操 3",
+      "duration": 1.0,
+      "speed": 300,
+      "image_path": "action_groups\\健体操.png",
+      "joint_angles": [
+        510,
+        300,
+        200,
+        540,
+        710,
+        860,
+        720,
+        420,
+        510,
+        500
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": "",
+      "emoji": 6
+    },
+    {
+      "action_name": "健体操 4",
+      "duration": 1.0,
+      "speed": 300,
+      "image_path": "action_groups\\健体操.png",
+      "joint_angles": [
+        770,
+        260,
+        340,
+        280,
+        750,
+        720,
+        720,
+        420,
+        510,
+        500
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": "",
+      "emoji": 6
+    },
+    {
+      "action_name": "健体操 5",
+      "duration": 1.0,
+      "speed": 300,
+      "image_path": "action_groups\\健体操.png",
+      "joint_angles": [
+        770,
+        260,
+        340,
+        280,
+        750,
+        720,
+        720,
+        420,
+        510,
+        500
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": "",
+      "emoji": 6
+    },
+    {
+      "action_name": "健体操 6",
+      "duration": 1.0,
+      "speed": 300,
+      "image_path": "action_groups\\健体操.png",
+      "joint_angles": [
+        510,
+        530,
+        90,
+        540,
+        480,
+        970,
+        720,
+        420,
+        510,
+        500
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": "",
+      "emoji": 6
+    }
+  ]
+}

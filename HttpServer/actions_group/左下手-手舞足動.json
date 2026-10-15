@@ -1,0 +1,26 @@
+{
+  "start_delay": 0.0,
+  "frames": [
+    {
+      "action_name": "左下手-手舞足動",
+      "duration": 1,
+      "image_path": "action_groups\\左下手-手舞足動.png",
+      "joint_angles": [
+        569,
+        328,
+        416,
+        580,
+        530,
+        694,
+        518,
+        1000,
+        591,
+        591
+      ],
+      "switch_data": 1,
+      "sync": false,
+      "type": "motion",
+      "voice": ""
+    }
+  ]
+}

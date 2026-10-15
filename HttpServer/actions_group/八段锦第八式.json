@@ -1,0 +1,23 @@
+[
+  {
+    "action_name": "八段锦第八式 1",
+    "duration": 2.0,
+    "image_path": "action_groups\\八段锦第八式.png",
+    "joint_angles": [
+      434,
+      252,
+      528,
+      618,
+      758,
+      516,
+      500,
+      500,
+      500,
+      500
+    ],
+    "switch_data": 1,
+    "sync": false,
+    "type": "motion",
+    "voice": ""
+  }
+]
