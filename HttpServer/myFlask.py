@@ -4,11 +4,14 @@ import json, logging, asyncio, threading, sys, datetime, os, webbrowser, time, s
 import importlib
 import importlib.metadata
 from io import StringIO
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 
 import requests
 from flask import Flask, request, jsonify, render_template, send_file, send_from_directory, Response, redirect
 from werkzeug.utils import secure_filename
 from HttpServer.mylib import BLE, Magos, TaskManager, OTAService, MusicTransferManager, blockly_programs, ui_prefs
+from HttpServer.mylib import action_groups, ble_angle, ble_debug, ble_notes
 from HttpServer.mylib.file_replace import write_json_atomic
 from HttpServer.mylib.Magos import RESET_INITIAL_POSITIONS
 from HttpServer.mylib.LicenseManager import AGENT_LICENSE_TARGETS, LicenseManager
@@ -103,8 +106,11 @@ def _access_line_for_request(method: str, path: str):
         ("POST", "/api/robot/control_mode"): "Switch control mode",
         ("GET", "/api/robot/global_speed"): "Read global servo speed",
         ("POST", "/api/robot/global_speed"): "Set global servo speed",
+        ("GET", "/api/robot/servo_speed"): "Read slot servo speed",
+        ("POST", "/api/robot/servo_speed"): "Set slot servo speed",
         ("POST", "/api/upload_music"): "Upload music",
         ("POST", "/api/play_music"): "Play music",
+        ("POST", "/api/piano/play"): "Play piano notes",
         ("POST", "/api/pause_music"): "Pause music",
         ("POST", "/api/delete_music"): "Delete music",
         ("POST", "/api/music/sync_now"): "Sync music list",
@@ -177,6 +183,8 @@ class SlotMagosMap:
 
 
 class FlaskApp:
+    ROBOT_SLOTS = tuple("ABCDEFGH")
+
     # comment fixed
     CAMERA_SCORES_FILE = "cameraScores.json"
     CAMERA_SCORES_DETAIL_FILE = "cameraScoresDetail.json"
@@ -220,16 +228,20 @@ class FlaskApp:
         self._client_shutdown_grace_sec = 5.0
         self._client_janitor_sec = 5.0
         self._shutdown_on_idle = False
-        # PyInstaller：首启时把出厂动作组缺名补入 exe 旁持久目录，避免 _MEI 解压目录重建后用户新增动作组丢失。
+        # PyInstaller：先迁 exe 旁旧数据到 LocalAppData 根，再 seed 可写目录。
+        if getattr(sys, "frozen", False):
+            from HttpServer.mylib import data_paths
+
+            data_paths.migrate_legacy_beside_exe()
+        # PyInstaller：首启时把出厂动作组缺名补入数据根，避免 _MEI 解压目录重建后用户新增动作组丢失。
         self._ensure_persistent_actions_dir_seeded()
-        # PyInstaller：必须先落盘 exe 同目录 data.json，否则 _music_data_json_path 会回退到 _MEI/static/data.json，
+        # PyInstaller：必须先落盘数据根 data.json，否则 _music_data_json_path 会回退到 _MEI/static/data.json，
         # 导致 LoadActionGroup 把动作清单写进 PyInstaller 临时目录，重启就丢。
         self._ensure_frozen_exe_music_manifest_seed()
         # comment fixed
         self.LoadActionGroup()
 
         # region
-        self.ROBOT_SLOTS = tuple("ABCDEF")
         self.slot_bindings = {s: {} for s in self.ROBOT_SLOTS}
         self._ble_handles = {}
         self._ble_workers = {}
@@ -700,10 +712,22 @@ class FlaskApp:
     def serve_frontend_asset(self, filename):
         return send_from_directory(self._frontend_dist_dir(), filename)
 
+    def serve_favicon(self):
+        """Browser tab / shortcut icon: solid-white MAGOSMASTER app icon."""
+        static_dir = os.path.join(self.current_dir, "static")
+        for name in ("favicon.ico", os.path.join("images", "AppIcon.ico")):
+            path = os.path.join(static_dir, name)
+            if os.path.isfile(path):
+                return send_file(path, mimetype="image/x-icon")
+        return ("", 404)
+
     def _register_routes(self):
         """Register all routes."""
         _access_logger.info("Register HTTP routes")
         self.app.before_request(self._tunnel_guard)
+        self.app.add_url_rule(
+            "/favicon.ico", view_func=self.serve_favicon, methods=["GET"]
+        )
         self.app.add_url_rule(
             "/api/tunnel/start", view_func=self.tunnel_start, methods=["POST"]
         )
@@ -717,6 +741,8 @@ class FlaskApp:
             "/bundle.js", view_func=self.serve_frontend_bundle, methods=["GET"]
         )
         self.app.add_url_rule("/action", view_func=self.action_index, methods=["GET"])
+        self.app.add_url_rule("/api/build-info", view_func=self.build_info, methods=["GET"])
+        self.app.add_url_rule("/api/ble_debug", view_func=self.ble_debug_events, methods=["GET", "DELETE"])
         self.app.add_url_rule(
             "/models/<path:filename>",
             view_func=self.serve_frontend_model,
@@ -827,7 +853,13 @@ class FlaskApp:
             methods=["GET", "POST"],
         )
         self.app.add_url_rule(
+            "/api/robot/servo_speed", view_func=self.slot_servo_speed, methods=["GET", "POST"]
+        )
+        self.app.add_url_rule(
             "/api/robot/status", view_func=self.robot_status, methods=["GET"]
+        )
+        self.app.add_url_rule(
+            "/api/piano/play", view_func=self.play_piano_note, methods=["POST"]
         )
         self.app.add_url_rule(
             "/api/robot/battery_display", view_func=self.set_battery_display, methods=["POST"]
@@ -1265,6 +1297,42 @@ class FlaskApp:
             return send_file(frontend_action)
         return jsonify({"status": "error", "message": "Action workbench is not built"}), 503
 
+    def ble_debug_events(self):
+        if request.method == "DELETE":
+            response = jsonify({"cursor": ble_debug.clear()})
+        else:
+            after = request.args.get("after", default=0, type=int)
+            response = jsonify(ble_debug.snapshot(max(0, after or 0)))
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    def build_info(self):
+        info = {"version": "1.0.0", "kind": "development", "build_id": None, "built_at": None, "notes": "开发环境，版本信息以源码为准。"}
+        if getattr(sys, "frozen", False):
+            info.update({"version": None, "kind": "unarchived", "notes": "直接打包的未归档测试包。"})
+            try:
+                with open(os.path.join(sys._MEIPASS, "build_info.json"), encoding="utf-8") as file:
+                    candidate = json.load(file)
+                if candidate.get("kind") == "archived" and candidate.get("version") and candidate.get("build_id"):
+                    info = candidate
+            except (OSError, ValueError, AttributeError):
+                pass
+        else:
+            try:
+                root = os.path.abspath(os.path.join(self.current_dir, "..", "..", ".."))
+                with open(os.path.join(root, "VERSION"), encoding="utf-8") as file:
+                    info["version"] = file.read().strip()
+                with open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8") as file:
+                    content = file.read()
+                match = re.search(rf"(?ms)^## \[{re.escape(info['version'])}\][^\n]*\n(.*?)(?=^## |\Z)", content)
+                if match:
+                    info["notes"] = match.group(1).strip()
+            except OSError:
+                info["version"] = None
+        response = jsonify(info)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
     def sudu(self):
         return render_template("shudu.html")
 
@@ -1299,14 +1367,13 @@ class FlaskApp:
 
     def _normalize_robot_slot(self, raw, default="A"):
         s = str(raw or default).strip().upper()
-        slots = getattr(self, "ROBOT_SLOTS", tuple("ABCDEF"))
-        return s if s in slots else default
+        return s if s in self.ROBOT_SLOTS else default
 
     def _stop_music_on_connected_slots(self):
         success_slots = []
         skipped_slots = []
         failed = []
-        for slot in getattr(self, "ROBOT_SLOTS", tuple("ABCDEF")):
+        for slot in self.ROBOT_SLOTS:
             mag = self._magos_by_slot.get(slot) if getattr(self, "_magos_by_slot", None) else None
             worker = mag.BLE_worker if mag else None
             if not worker or not worker.is_connected():
@@ -1330,13 +1397,19 @@ class FlaskApp:
         """Parallel reset (servo + stop music) for every connected slot."""
         skipped_slots = []
         target_pairs = []
-        for slot in getattr(self, "ROBOT_SLOTS", tuple("ABCDEF")):
+        for slot in self.ROBOT_SLOTS:
             mag = self._magos_by_slot.get(slot) if getattr(self, "_magos_by_slot", None) else None
             worker = mag.BLE_worker if mag else None
-            if not worker or not worker.is_connected():
+            if not worker:
                 skipped_slots.append(slot)
                 continue
-            target_pairs.append((slot, mag))
+            controller = worker.ble_handle
+            ticket = controller.reserve_reset()
+            if ticket[2] is None:
+                controller.release_reset(ticket)
+                skipped_slots.append(slot)
+                continue
+            target_pairs.append((slot, mag, controller, ticket))
 
         if not target_pairs:
             return {
@@ -1348,24 +1421,36 @@ class FlaskApp:
         outcomes = {}
         lock = threading.Lock()
 
-        def _run_reset(slot, mag):
+        def _run_reset(slot, mag, controller, ticket):
+            context = BLE.reset_write_ticket.set(ticket)
+            error = None
             try:
                 self._reset_slot_magos(slot, mag)
-                with lock:
-                    outcomes[slot] = "success"
             except Exception as exc:
+                error = exc
+            finally:
+                BLE.reset_write_ticket.reset(context)
+                controller.release_reset(ticket, invalidate=error is not None)
                 with lock:
-                    outcomes[slot] = exc
+                    outcomes.setdefault(slot, error if error is not None else "success")
 
         threads = []
-        for slot, mag in target_pairs:
-            t = threading.Thread(target=_run_reset, args=(slot, mag), daemon=True)
-            threads.append((slot, t))
-            t.start()
+        for slot, mag, controller, ticket in target_pairs:
+            t = threading.Thread(target=_run_reset, args=(slot, mag, controller, ticket), daemon=True)
+            try:
+                t.start()
+            except RuntimeError as exc:
+                controller.release_reset(ticket, invalidate=True)
+                with lock:
+                    outcomes[slot] = exc
+            else:
+                threads.append((slot, controller, ticket, t))
 
-        for slot, t in threads:
-            t.join(timeout=4.0)
+        deadline = time.monotonic() + 6.0
+        for slot, controller, ticket, t in threads:
+            t.join(timeout=max(0, deadline - time.monotonic()))
             if t.is_alive():
+                controller.release_reset(ticket, invalidate=True)
                 with lock:
                     if slot not in outcomes:
                         outcomes[slot] = TimeoutError("reset timed out")
@@ -1382,7 +1467,7 @@ class FlaskApp:
 
     def _connected_control_mode_slots(self):
         connected = []
-        for slot in getattr(self, "ROBOT_SLOTS", tuple("ABCDEF")):
+        for slot in self.ROBOT_SLOTS:
             mag = self._magos_by_slot.get(slot) if getattr(self, "_magos_by_slot", None) else None
             worker = mag.BLE_worker if mag else None
             try:
@@ -1402,7 +1487,7 @@ class FlaskApp:
                 "connected": slot in connected,
                 "mode": modes.get(slot, "blockly"),
             }
-            for slot in getattr(self, "ROBOT_SLOTS", tuple("ABCDEF"))
+            for slot in self.ROBOT_SLOTS
         ]
         locked = any(row["connected"] and row["mode"] == "llm" for row in slots)
         return {"locked": locked, "slots": slots}
@@ -1509,6 +1594,30 @@ class FlaskApp:
                 "actual_speed": Magos.servo_speed_actual_from_ui(ui_speed),
             }
         )
+
+    def slot_servo_speed(self):
+        """Read or set the default movement speed for one explicitly named slot."""
+        is_update = request.method == "POST"
+        payload = request.get_json(silent=True) if is_update else request.args
+        raw_slot = payload.get("slot") if hasattr(payload, "get") else None
+        slot = self._normalize_robot_slot(raw_slot, "")
+        if not slot:
+            return jsonify({"status": "failed", "message": "A valid slot is required"}), 400
+        mag = self._magos_by_slot.get(slot)
+        if mag is None:
+            return jsonify({"status": "failed", "message": f"Slot {slot} is not configured"}), 404
+
+        if is_update:
+            try:
+                ui_speed = mag.set_servo_speed_ui(payload.get("ui_speed"))
+            except ValueError as exc:
+                return jsonify({"status": "failed", "message": str(exc)}), 400
+        else:
+            ui_speed = mag.get_servo_speed_ui()
+        return jsonify({
+            "status": "success", "slot": slot, "ui_speed": ui_speed,
+            "actual_speed": Magos.servo_speed_actual_from_ui(ui_speed),
+        })
 
     def _map_ble_exception(self, error, default_code="ble_scan_failed"):
         if isinstance(error, TimeoutError):
@@ -1650,7 +1759,9 @@ class FlaskApp:
             target = {}
             slot = "A"
             if isinstance(payload, dict):
-                slot = self._normalize_robot_slot(payload.get("slot"), "A")
+                slot = self._normalize_robot_slot(payload.get("slot") or "A", "")
+                if not slot:
+                    return self._ble_error_response("invalid_slot", "Invalid robot slot", 400, stage="connect")
                 target = {
                     "address": str(payload.get("address") or "").strip(),
                     "name": str(payload.get("name") or "").strip(),
@@ -1663,7 +1774,7 @@ class FlaskApp:
                 print("错误：没有选中蓝牙设备")
                 return ["False"]
 
-            mag = self._magos_by_slot.get(slot) or self.magos
+            mag = self._magos_by_slot.get(slot)
             worker = mag.BLE_worker if mag else None
             if not worker or not worker.loop:
                  print("ERROR: BLE_worker or loop not initialized")
@@ -1896,8 +2007,10 @@ class FlaskApp:
         """BLE设备断开连接"""
         print("DEBUG: BLE_Disconnect called (Sync mode)")
         try:
-            slot = self._normalize_robot_slot(request.args.get("slot"), "A")
-            mag = self._magos_by_slot.get(slot) or self.magos
+            slot = self._normalize_robot_slot(request.args.get("slot") or "A", "")
+            if not slot:
+                return jsonify({"error": "Invalid robot slot"}), 400
+            mag = self._magos_by_slot.get(slot)
             worker = mag.BLE_worker if mag else None
             if not worker or not worker.loop:
                  print("ERROR: BLE_worker or loop not initialized")
@@ -1928,8 +2041,9 @@ class FlaskApp:
 
     def reset_robot(self):
         """Reset all connected robots (servo home + stop background audio)."""
+        if not self.task_manager.begin_reset():
+            return jsonify({"status": "failed", "message": "Reset already in progress"}), 409
         try:
-            self.task_manager.stop_task()
             result = self._reset_all_connected_slots()
             success = result["success_slots"]
             skipped = result["skipped_slots"]
@@ -1982,6 +2096,8 @@ class FlaskApp:
         except Exception as e:
             print(f"Reset failed: {e}")
             return jsonify({"status": "failed", "message": str(e)}), 500
+        finally:
+            self.task_manager.finish_reset()
 
     def robot_status(self):
         """Get robot status."""
@@ -2006,7 +2122,7 @@ class FlaskApp:
                 except (ValueError, TypeError):
                     return None
 
-            for s in getattr(self, "ROBOT_SLOTS", tuple("ABCDEF")):
+            for s in self.ROBOT_SLOTS:
                 mag = self._magos_by_slot.get(s) if getattr(self, "_magos_by_slot", None) else None
                 w = mag.BLE_worker if mag else None
                 conn = bool(w.is_connected()) if w else False
@@ -2055,6 +2171,8 @@ class FlaskApp:
                         "agentId": agent_id,
                         "voice_id": voice_id,
                         "voiceId": voice_id,
+                        "note_list": getattr(dh, "note_list", None) if conn else None,
+                        "note_list_pending": conn and getattr(dh, "note_list_pending", False),
                         "license_agent_allowed": license_agent_allowed,
                         "licenseAgentAllowed": license_agent_allowed,
                         "conn_interval_target_units": conn_interval_target_units,
@@ -2099,6 +2217,7 @@ class FlaskApp:
                 "connected_device": device_name,
                 "name": device_name,
                 "status": task_status,
+                "motion_error": getattr(self.task_manager, "motion_error", ""),
                 "battery": battery,
                 "firmware_version": firmware_version,
                 "firmwareVersion": firmware_version,
@@ -2121,6 +2240,52 @@ class FlaskApp:
         except Exception as e:
             print(f"Get status failed: {e}")
             return jsonify({"error": str(e)}), 500
+
+    def play_piano_note(self):
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify(ok=False, code="invalid_request"), 400
+        slots = payload.get("slots")
+        note_ids = payload.get("note_ids", [payload.get("note_id")])
+        if (
+            not isinstance(slots, list)
+            or not 1 <= len(slots) <= len(self.ROBOT_SLOTS)
+            or any(not isinstance(slot, str) or slot not in self.ROBOT_SLOTS for slot in slots)
+            or len(set(slots)) != len(slots)
+            or not isinstance(note_ids, list)
+            or not 1 <= len(note_ids) <= ble_notes.MAX_NOTES_PER_FRAME
+            or any(type(note_id) is not int or not 1 <= note_id <= ble_notes.MAX_NOTE_ID for note_id in note_ids)
+        ):
+            return jsonify(ok=False, code="invalid_request"), 400
+
+        requested_notes = set(note_ids)
+        robots = {}
+        for slot in slots:
+            robot = self._magos_by_slot.get(slot)
+            worker = robot.BLE_worker if robot else None
+            catalog = worker.ble_handle.note_list if worker and worker.is_connected() else None
+            if catalog and requested_notes.issubset(note["n"] for note in catalog):
+                robots[slot] = robot
+        if not robots:
+            return jsonify(ok=False, code="note_unavailable", sent=[], failed=slots), 409
+
+        def send(robot):
+            try:
+                return bool(robot.play_note(note_ids))
+            except ble_notes.NoteProtocolError as exc:
+                logging.getLogger(__name__).warning("Piano note write failed: %s", exc)
+                return False
+
+        if len(robots) == 1:
+            results = [send(next(iter(robots.values())))]
+        else:
+            with ThreadPoolExecutor(max_workers=len(robots)) as executor:
+                results = list(executor.map(send, robots.values()))
+        sent = [slot for slot, wrote in zip(robots, results) if wrote]
+        failed = [slot for slot in slots if slot not in sent]
+        if failed:
+            return jsonify(ok=bool(sent), sent=sent, failed=failed), 200 if sent else 502
+        return jsonify(ok=True, sent=sent)
 
     def set_battery_display(self):
         """Set battery display mode."""
@@ -2269,7 +2434,7 @@ class FlaskApp:
             if raw_slot is None:
                 raw_slot = data.get("Slot", data.get("slot_id"))
             slot = str(raw_slot or "").strip().upper()
-            known_slots = getattr(self, "ROBOT_SLOTS", tuple("ABCDEF"))
+            known_slots = self.ROBOT_SLOTS
             if not slot or slot not in known_slots:
                 return jsonify({
                     "status": "failed",
@@ -2590,23 +2755,21 @@ class FlaskApp:
     def _persistent_actions_group_dir(self):
         """User-writable actions_group directory.
 
-        Frozen 模式下落到 exe 旁的真实目录（与 _MEI 解压目录解耦，重启不丢）；
+        Frozen 模式下落到 LocalAppData 数据根（与 _MEI 解压目录解耦，重启不丢）；
         源码模式下沿用 HttpServer/actions_group，行为完全等价。
         """
         if getattr(sys, "frozen", False):
-            exe_dir = os.path.dirname(sys.executable)
-            if exe_dir:
-                return os.path.join(exe_dir, "actions_group")
+            from HttpServer.mylib import data_paths
+
+            return data_paths.actions_group_dir()
         return self.actions_group_path
 
     def _persistent_user_registry_path(self):
-        """User action-group registry path; persists beside exe in frozen mode."""
+        """User action-group registry path; persists under data root in frozen mode."""
         if getattr(sys, "frozen", False):
-            exe_dir = os.path.dirname(sys.executable)
-            if exe_dir:
-                return os.path.join(
-                    exe_dir, "runtime", "action_group_user_registry.json"
-                )
+            from HttpServer.mylib import data_paths
+
+            return data_paths.user_registry_path()
         return os.path.join(
             self.current_dir, "runtime", "action_group_user_registry.json"
         )
@@ -2794,27 +2957,47 @@ class FlaskApp:
         if changed:
             self._save_music_manifest(payload)
 
-    def _validate_action_group_motion_payload(self, content):
-        try:
-            _, frames = Magos.parse_action_group_payload(content)
-        except (TypeError, ValueError):
-            return False
-        if not frames:
-            return False
-        first = frames[0]
-        if not isinstance(first, dict):
-            return False
-        joint_angles = first.get("joint_angles")
-        if not isinstance(joint_angles, (list, tuple)) or len(joint_angles) < 6:
-            return False
-        try:
-            for frame in frames:
-                if not isinstance(frame, dict):
-                    return False
-                Magos.normalize_action_emoji(frame.get("emoji"))
-        except ValueError:
-            return False
-        return True
+    def _normalize_action_group(self, payload, source, mag=None, preserve_raw=False, raw_output=False):
+        get_default_speed = getattr(mag, "get_servo_speed_actual", Magos.get_global_servo_speed_actual)
+        return action_groups.normalize_payload(
+            payload, source=source, calibration=self._get_mag_server_clamp(mag),
+            default_speed=get_default_speed(), preserve_raw=preserve_raw, raw_output=raw_output,
+        )
+
+    def _prepare_workbench_action(self, data, source, mag, *, raw_output=False):
+        frames = data.get("frames")
+        # Older workbench clients sent named slider positions and did not declare a unit.
+        # Their numeric speed kept the legacy UI/actual compatibility convention.
+        if "servos" in data or (
+            isinstance(frames, list) and frames and isinstance(frames[0], dict)
+            and "servos" in frames[0]
+        ):
+            frames = [data] if frames is None else frames
+            if not isinstance(frames, list):
+                raise ValueError("Invalid action frames")
+            converted = []
+            for index, frame in enumerate(frames, 1):
+                servos = frame.get("servos") if isinstance(frame, dict) else None
+                if not isinstance(servos, dict):
+                    raise ValueError(f"{source} 第 {index} 帧缺少舵机位置")
+                joint_angles = [
+                    int(round(float(servos[key]))) if servos.get(key) is not None else None
+                    for key in action_groups.SERVO_KEYS
+                ]
+                speed_input = frame.get("speed")
+                converted.append({
+                    "joint_angles": joint_angles,
+                    "duration": float(frame.get("duration", 1.0)),
+                    "speed": Magos.resolve_action_speed(speed_input) if speed_input is not None else None,
+                    "emoji": Magos.normalize_action_emoji(frame.get("emoji")),
+                    "action_name": frame.get("action_name") or frame.get("name"),
+                })
+            data = {
+                **data, "frames": converted, "joint_angles_unit": "degree",
+                "servo_ids": list(range(ble_angle.SERVO_COUNT)),
+                "start_delay": Magos.normalize_action_start_delay(data.get("start_delay")),
+            }
+        return self._normalize_action_group(data, source, mag, raw_output=raw_output or data.get("joint_angles_unit") == "raw")
 
     def _write_action_group_json_file(self, file_path, content):
         write_json_atomic(file_path, content)
@@ -2826,10 +3009,7 @@ class FlaskApp:
         if not normalized_id:
             raise ValueError("Invalid action group id")
 
-        if not self._validate_action_group_motion_payload(content):
-            raise ValueError(f"Invalid action group payload for {normalized_id}")
-        start_delay, frames = Magos.parse_action_group_payload(content)
-        content = {"start_delay": start_delay, "frames": frames}
+        content, _ = self._normalize_action_group(content, f"{normalized_id}.json", preserve_raw=True)
 
         registry = self._load_action_group_registry()
         registry_ids = {
@@ -2869,12 +3049,7 @@ class FlaskApp:
         target = max(0.0, min(180.0, target))
 
         clamp = self._get_mag_server_clamp(mag)
-        v0, v90, v180 = clamp.get(servo_key, (500, 500, 500))
-        if target <= 90.0:
-            raw = v0 + (v90 - v0) * (target / 90.0)
-        else:
-            raw = v90 + (v180 - v90) * ((target - 90.0) / 90.0)
-        return int(round(raw))
+        return int(round(Magos.interpolate_servo_position(target, clamp.get(servo_key, (500, 500, 500)))))
 
     def _default_action_joint_angles(self, mag=None):
         target_mag = mag or getattr(self, "magos", None)
@@ -2975,19 +3150,17 @@ class FlaskApp:
         return self._raw_to_angle_value(clamp_key, raw_value, mag=mag)
 
     def _build_action_group_pose_from_reset_targets(self, mag=None):
-        pose = {}
-        positions = list(RESET_INITIAL_POSITIONS)
-        for mapping in self._action_group_servo_mapping():
-            raw_index = mapping["raw_index"]
-            raw_value = positions[raw_index] if raw_index < len(positions) else 500
-            pose[mapping["payload_key"]] = self._raw_to_angle_value(
-                mapping["clamp_key"], raw_value, mag=mag
+        return {
+            mapping["payload_key"]: self._raw_to_angle_value(
+                mapping["clamp_key"], RESET_INITIAL_POSITIONS[mapping["raw_index"]], mag=mag,
             )
-        return pose
+            for mapping in self._action_group_servo_mapping()
+        }
 
     def _build_reset_mapping_debug(self, mag=None):
         rows = []
         positions = list(RESET_INITIAL_POSITIONS)
+        angles = self._build_action_group_pose_from_reset_targets(mag)
         for mapping in self._action_group_servo_mapping():
             raw_index = mapping["raw_index"]
             reset_raw = positions[raw_index] if raw_index < len(positions) else None
@@ -2996,112 +3169,64 @@ class FlaskApp:
                     "payload_key": mapping["payload_key"],
                     "raw_index": raw_index,
                     "reset_raw": reset_raw,
-                    "ui_angle": self._raw_to_angle_value(
-                        mapping["clamp_key"], reset_raw, mag=mag
-                    ),
+                    "ui_angle": angles[mapping["payload_key"]],
                 }
             )
         return rows
 
-    def _action_group_servo_raw_indices(self):
-        return [
-            int(item["raw_index"])
-            for item in self._action_group_servo_mapping()
-        ]
-
-    def _count_action_group_servos_received(self, received):
-        if not isinstance(received, dict):
-            return 0
-        required = set(self._action_group_servo_raw_indices())
-        return sum(1 for idx in required if idx in received)
-
-    def _try_refresh_servo_positions_once(self, mag=None, timeout_ms=500):
-        target_mag = mag or getattr(self, "magos", None)
-        ble_worker = getattr(target_mag, "BLE_worker", None)
-        if not ble_worker or not ble_worker.is_connected():
-            return False, 0
-
-        base_addr = int(getattr(ble_worker, "DEV_SERVO_BASE", 0x01))
-        read_targets = list(range(base_addr, base_addr + 10))
-        received = {}
-        received_lock = threading.Lock()
-        done_event = threading.Event()
-
-        callbacks = getattr(ble_worker, "callbacks", None)
-        previous_callback = callbacks.get(base_addr) if isinstance(callbacks, dict) else None
-
-        def _decode_servo_raw(dev_data):
-            if isinstance(dev_data, (bytes, bytearray)):
-                payload = bytes(dev_data)
-            elif isinstance(dev_data, list):
-                payload = bytes(int(x) & 0xFF for x in dev_data)
-            else:
-                return None
-
-            if len(payload) >= 2:
-                return int.from_bytes(payload[:2], byteorder="little", signed=False)
-            if len(payload) == 1:
-                return int(payload[0])
-            return None
-
-        def _on_servo_data(dev_addr, dev_data):
-            raw_value = _decode_servo_raw(dev_data)
-            if raw_value is None:
-                return
-
-            try:
-                addr = int(dev_addr)
-            except (TypeError, ValueError):
-                return
-
-            logic_index = addr - base_addr
-            if logic_index < 0 or logic_index >= 10:
-                return
-
-            if target_mag and getattr(target_mag, "robotData", None):
-                try:
-                    target_mag.robotData.update_single_angle(int(raw_value), logic_index)
-                except Exception as update_error:
-                    print(f"ActionGroup servo cache update failed: {update_error}")
-
-            with received_lock:
-                received[logic_index] = int(raw_value)
-                if len(received) >= 10:
-                    done_event.set()
-
-        try:
-            ble_worker.register_callback(base_addr, _on_servo_data)
-            ble_worker.read_multiple(read_targets)
-            wait_sec = max(0.05, float(timeout_ms) / 1000.0)
-            done_event.wait(wait_sec)
-        except Exception as e:
-            print(f"ActionGroup live pose refresh failed: {e}")
-        finally:
-            if isinstance(callbacks, dict):
-                if previous_callback is None:
-                    callbacks.pop(base_addr, None)
-                else:
-                    callbacks[base_addr] = previous_callback
-
-        received_count = len(received)
-        action_group_count = self._count_action_group_servos_received(received)
-        ok = action_group_count >= 6
-        if received_count > 0 and target_mag:
-            # A partial 0x03 batch still refreshed robotData and is usable as
-            # the cache when a later read does not complete.
-            setattr(target_mag, "_action_group_pose_cache_valid", True)
-        return ok, received_count
-
     def _read_action_group_pose_snapshot(self, mag=None, timeout_ms=500):
         target_mag = mag or getattr(self, "magos", None)
-        ok, received_count = self._try_refresh_servo_positions_once(
-            mag=target_mag, timeout_ms=timeout_ms
-        )
-        return {
-            "source": "live" if ok else "cache",
-            "servos": self._build_action_group_pose(mag=target_mag),
-            "received_count": received_count,
-        }
+        pose = self._build_action_group_pose(mag=target_mag, prefer_robot_data=False)
+        worker = getattr(target_mag, "BLE_worker", None)
+        if not worker or not worker.is_connected():
+            return {"source": "cache", "servos": pose, "received_count": 0}
+
+        with worker.pose_read_lock:
+            ticket = worker.capture_write()
+            received = {}
+            done = threading.Event()
+            base = worker.DEV_SERVO_BASE
+            previous = worker.callbacks.get(base)
+            timeout = max(0.05, float(timeout_ms) / 1000.0)
+
+            def on_position(address, payload):
+                if len(payload) != 2 or not worker.write_is_current(ticket):
+                    return
+                index = address - base
+                value = int.from_bytes(payload, "little")
+                if not 0 <= index < 10 or value == 0xFFFF:
+                    return
+                received[index] = value
+                target_mag.robotData.update_single_angle(value, index)
+                if len(received) == 10:
+                    done.set()
+
+            future = None
+            try:
+                worker.register_callback(base, on_position)
+                future = worker.read_multiple(range(base, base + 10), ticket=ticket)
+                if future.result(timeout=timeout):
+                    done.wait(timeout)
+            except Exception as error:
+                if future is not None:
+                    future.cancel()
+                print(f"ActionGroup live pose refresh failed: {error}")
+            finally:
+                if previous is None:
+                    worker.callbacks.pop(base, None)
+                else:
+                    worker.callbacks[base] = previous
+            received = received.copy() if worker.write_is_current(ticket) else {}
+
+        if received:
+            target_mag._action_group_pose_cache_valid = True
+        mapping = self._action_group_servo_mapping()
+        for item in mapping:
+            index = item["raw_index"]
+            if index in received:
+                pose[item["payload_key"]] = self._raw_to_angle_value(item["clamp_key"], received[index], mag=target_mag)
+        enough = all(item["raw_index"] in received for item in mapping)
+        return {"source": "live" if enough else "cache", "servos": pose, "received_count": len(received), "raw_positions": received}
 
     def _reset_slot_magos(self, slot, mag):
         if not mag:
@@ -3152,16 +3277,17 @@ class FlaskApp:
         }
 
     def _resolve_action_group_slot_magos(self, raw_slot, default="A"):
+        requested = str(raw_slot or "").strip().upper()
+        if requested and requested not in self.ROBOT_SLOTS:
+            return requested, None
         slot = self._normalize_robot_slot(raw_slot, default)
-        mag = self._magos_by_slot.get(slot) if getattr(self, "_magos_by_slot", None) else None
-        if not mag:
-            mag = getattr(self, "magos", None)
+        by_slot = getattr(self, "_magos_by_slot", {}) or {}
+        mag = by_slot.get(slot) if by_slot or slot != "A" else getattr(self, "magos", None)
         return slot, mag
 
     def action_group_current_pose(self):
         try:
-            slot = self._normalize_robot_slot(request.args.get("slot"), "A")
-            slot, mag = self._resolve_action_group_slot_magos(slot, "A")
+            slot, mag = self._resolve_action_group_slot_magos(request.args.get("slot"), "A")
             ble_worker = getattr(mag, "BLE_worker", None)
             if not ble_worker or not ble_worker.is_connected():
                 return (
@@ -3214,6 +3340,7 @@ class FlaskApp:
             return jsonify({"status": "failed", "message": str(e)}), 500
 
     def action_group_reset(self):
+        resetting = False
         try:
             data = request.get_json(silent=True) or {}
             slot, mag = self._resolve_action_group_slot_magos(data.get("slot"), "A")
@@ -3232,7 +3359,10 @@ class FlaskApp:
             if not mag:
                 return jsonify({"status": "failed", "slot": slot, "message": "Magos not initialized"}), 500
 
-            before = self._read_action_group_pose_snapshot(mag=mag, timeout_ms=1200)
+            resetting = self.task_manager.begin_reset()
+            if not resetting:
+                return jsonify({"status": "failed", "message": "Reset already in progress"}), 409
+            before = {"source": "cache", "servos": self._build_action_group_pose(mag=mag, prefer_robot_data=False), "received_count": 0}
             try:
                 self._reset_slot_magos(slot, mag)
             except Exception as reset_error:
@@ -3255,17 +3385,17 @@ class FlaskApp:
             after = self._read_action_group_pose_snapshot_with_retries(
                 mag=mag, timeout_ms=1200, retries=3, interval_sec=0.4
             )
-            verified = (
-                str(after.get("source") or "").lower() == "live"
-                and int(after.get("received_count") or 0) >= 6
-            )
-
             before_servos = before.get("servos") or {}
-            # 滑条始终与主界面 handle_reset 一致：用 ServerClamp 反算归位目标，不用 BLE 读回的 robot_data 角度
             after_servos = self._build_action_group_pose_from_reset_targets(mag=mag)
+            live_read = str(after.get("source") or "").lower() == "live"
+            after_servos_live = (after.get("servos") or {}) if live_read else {}
+            readback = after.get("raw_positions", {})
+            verified = live_read and all(
+                readback.get(mapping["raw_index"]) == RESET_INITIAL_POSITIONS[mapping["raw_index"]]
+                for mapping in self._action_group_servo_mapping()
+            )
             after_servos_source = "reset_target"
             after_source = after.get("source") if verified else "reset_target"
-            after_servos_live = after.get("servos") or {} if verified else {}
 
             max_delta = 0
             for key in set(before_servos.keys()) | set(after_servos.keys()):
@@ -3306,139 +3436,71 @@ class FlaskApp:
         except Exception as e:
             print(f"Action group reset failed: {e}")
             return jsonify({"status": "failed", "message": str(e)}), 500
+        finally:
+            if resetting:
+                self.task_manager.finish_reset()
 
     def action_group_preview_servo(self):
+        data = request.get_json(silent=True) or {}
+        slot, mag = self._resolve_action_group_slot_magos(data.get("slot"), "A")
+        worker = getattr(mag, "BLE_worker", None)
+        if not worker or not worker.is_connected():
+            return jsonify({"status": "failed", "slot": slot, "message": f"BLE not connected for slot {slot}"}), 409
+
+        single = "servos" not in data
+        servo = str(data.get("servo") or "").strip()
+        servos = {servo: data.get("angle")} if single else data["servos"]
         try:
-            data = request.get_json(silent=True) or {}
-            slot, mag = self._resolve_action_group_slot_magos(data.get("slot"), "A")
-            ble_worker = getattr(mag, "BLE_worker", None)
-            if not ble_worker or not ble_worker.is_connected():
-                return (
-                    jsonify(
-                        {
-                            "status": "failed",
-                            "slot": slot,
-                            "message": f"BLE not connected for slot {slot}",
-                        }
-                    ),
-                    409,
-                )
-            if not mag:
-                return jsonify({"status": "failed", "slot": slot, "message": "Magos not initialized"}), 500
-
-            servo_key = str(data.get("servo") or "").strip()
-            mapping_lookup = {
-                item["payload_key"]: item for item in self._action_group_servo_mapping()
+            if not isinstance(servos, dict) or not servos or not set(servos).issubset(action_groups.SERVO_KEYS):
+                raise ValueError("Invalid servo key")
+            angles = {
+                key: action_groups.integer(value, 0, 180, f"{key} 角度")
+                for key, value in servos.items()
             }
-            mapping = mapping_lookup.get(servo_key)
-            if not mapping:
-                return jsonify({"status": "failed", "message": "Invalid servo key"}), 400
-
-            try:
-                target_angle = float(data.get("angle"))
-            except (TypeError, ValueError):
-                return jsonify({"status": "failed", "message": "Invalid angle"}), 400
-            target_angle = int(round(max(0.0, min(180.0, target_angle))))
-
-            sent_raw = mag.set_robot_server(mapping["command_index"], target_angle)
-            if sent_raw is None:
-                return jsonify({"status": "failed", "message": "Failed to send servo command"}), 500
-
-            return jsonify(
-                {
-                    "status": "success",
-                    "slot": slot,
-                    "servo": servo_key,
-                    "angle": target_angle,
-                }
-            )
-        except Exception as e:
-            print(f"Preview action group servo failed: {e}")
-            return jsonify({"status": "failed", "message": str(e)}), 500
+            mag.preview_servo_angles(angles)
+        except ValueError as error:
+            return jsonify({"status": "failed", "slot": slot, "message": str(error)}), 400
+        except ble_angle.MotionProtocolError as error:
+            return jsonify({"status": "failed", "slot": slot, "message": str(error)}), 409
+        except Exception as error:
+            print(f"Preview action group servo failed: {error}")
+            return jsonify({"status": "failed", "slot": slot, "message": str(error)}), 500
+        result = {"status": "success", "slot": slot}
+        if single:
+            result.update(servo=servo, angle=angles[servo])
+        else:
+            result["servos"] = angles
+        return jsonify(result)
 
     def action_group_execute(self):
         """Queue a validated local action sequence for the selected robot slot."""
+        data = request.get_json(silent=True) or {}
+        slot, mag = self._resolve_action_group_slot_magos(data.get("slot"), "A")
+        worker = getattr(mag, "BLE_worker", None)
+        if not worker or not worker.is_connected():
+            return jsonify({"status": "failed", "slot": slot, "message": f"BLE not connected for slot {slot}"}), 409
+
         try:
-            data = request.get_json(silent=True) or {}
-            slot, mag = self._resolve_action_group_slot_magos(data.get("slot"), "A")
-            ble_worker = getattr(mag, "BLE_worker", None)
-            if not ble_worker or not ble_worker.is_connected():
-                return (
-                    jsonify(
-                        {
-                            "status": "failed",
-                            "slot": slot,
-                            "message": f"BLE not connected for slot {slot}",
-                        }
-                    ),
-                    409,
-                )
-
-            try:
-                start_delay, raw_frames = Magos.parse_action_group_payload(data)
-            except ValueError as e:
-                return jsonify({"status": "failed", "message": str(e)}), 400
-            if not raw_frames:
-                return jsonify({"status": "failed", "message": "frames must be a non-empty list"}), 400
-            if len(raw_frames) > 256:
-                return jsonify({"status": "failed", "message": "Too many action frames"}), 400
-
-            prepared_frames = []
-            servo_mapping = self._action_group_servo_mapping()
-            for index, raw_frame in enumerate(raw_frames):
-                if not isinstance(raw_frame, dict):
-                    return jsonify({"status": "failed", "message": f"Invalid frame {index}"}), 400
-                servos = raw_frame.get("servos")
-                if not isinstance(servos, dict):
-                    return jsonify({"status": "failed", "message": f"Invalid servos in frame {index}"}), 400
-                try:
-                    duration = float(raw_frame.get("duration", 1.0))
-                except (TypeError, ValueError):
-                    return jsonify({"status": "failed", "message": f"Invalid duration in frame {index}"}), 400
-                duration = max(0.05, min(duration, 120.0))
-                try:
-                    actual_speed = Magos.resolve_action_speed(raw_frame.get("speed"))
-                except ValueError:
-                    return jsonify({"status": "failed", "message": f"Invalid speed in frame {index}"}), 400
-                try:
-                    emoji = Magos.normalize_action_emoji(raw_frame.get("emoji"))
-                except ValueError:
-                    return jsonify({"status": "failed", "message": f"Invalid emoji in frame {index}"}), 400
-                joint_angles = self._default_action_joint_angles(mag=mag)
-                for item in servo_mapping:
-                    payload_key = item["payload_key"]
-                    if payload_key not in servos:
-                        continue
-                    joint_angles[item["raw_index"]] = self._angle_to_raw_value(
-                        item["clamp_key"], servos[payload_key], mag=mag
-                    )
-                prepared_frames.append((joint_angles, duration, actual_speed, emoji))
-
-            def run_sequence():
-                if not self.task_manager.smart_sleep(start_delay):
-                    raise SystemExit("Action sequence stopped during start delay")
-                for joint_angles, duration, actual_speed, emoji in prepared_frames:
-                    if not self.task_manager.check_status():
-                        raise SystemExit("Action sequence stopped")
-                    if emoji is not None:
-                        mag.change_emoji(emoji)
-                    mag._execute_motion_frame(joint_angles, duration, actual_speed)
-
-            self.task_manager.start_task(run_sequence)
-            return jsonify(
-                {
-                    "status": "success",
-                    "slot": slot,
-                    "frame_count": len(prepared_frames),
-                    "start_delay": start_delay,
-                    "message": "Action sequence started",
-                }
-            )
-        except ValueError as e:
-            return jsonify({"status": "failed", "message": str(e)}), 400
-        except Exception as e:
-            print(f"Execute action group failed: {e}")
-            return jsonify({"status": "failed", "message": str(e)}), 500
+            ticket = worker.capture_write()
+            source = str(data.get("name") or "工作台动作")
+            group, _ = self._prepare_workbench_action(data, source, mag, raw_output=True)
+            if len(group["frames"]) > 256:
+                raise ValueError("Too many action frames")
+            if not worker.write_is_current(ticket):
+                raise ble_angle.MotionProtocolError(f"机位 {slot} 的连接或任务已变更，动作已停止")
+            if not self.task_manager.start_task(mag.play_action, group, ticket, source):
+                return jsonify({"status": "failed", "message": "Reset already in progress"}), 409
+            return jsonify({
+                "status": "success", "slot": slot, "frame_count": len(group["frames"]),
+                "start_delay": group["start_delay"], "message": "Action sequence started",
+            })
+        except (ValueError, OverflowError) as error:
+            return jsonify({"status": "failed", "message": str(error)}), 400
+        except ble_angle.MotionProtocolError as error:
+            return jsonify({"status": "failed", "slot": slot, "message": str(error)}), 409
+        except Exception as error:
+            print(f"Execute action group failed: {error}")
+            return jsonify({"status": "failed", "message": str(error)}), 500
 
     def action_group_unlock(self):
         """Release servo torque through the existing BLE worker command."""
@@ -3463,91 +3525,13 @@ class FlaskApp:
             if not file_stem:
                 return jsonify({"status": "failed", "message": "Action group name is required"}), 400
 
-            servo_mapping = self._action_group_servo_mapping()
-            start_delay = Magos.normalize_action_start_delay(data.get("start_delay"))
-            raw_frames = data.get("frames")
-            if raw_frames is not None:
-                if not isinstance(raw_frames, list) or not raw_frames:
-                    return jsonify({"status": "failed", "message": "Invalid frames payload"}), 400
-                payload = []
-                for frame_index, frame in enumerate(raw_frames):
-                    if not isinstance(frame, dict):
-                        return jsonify({"status": "failed", "message": "Invalid action frame"}), 400
-                    servos = frame.get("servos") or {}
-                    if not isinstance(servos, dict):
-                        return jsonify({"status": "failed", "message": "Invalid servos payload"}), 400
-                    try:
-                        duration = float(frame.get("duration", 1.0))
-                    except (TypeError, ValueError):
-                        return jsonify({"status": "failed", "message": "Invalid frame duration"}), 400
-                    duration = max(0.05, min(duration, 120.0))
-                    try:
-                        actual_speed = Magos.resolve_action_speed(frame.get("speed"))
-                    except ValueError:
-                        return jsonify({"status": "failed", "message": "Invalid frame speed"}), 400
-                    try:
-                        emoji = Magos.normalize_action_emoji(frame.get("emoji"))
-                    except ValueError:
-                        return jsonify({"status": "failed", "message": "Invalid frame emoji"}), 400
-                    joint_angles = [500] * 10
-                    for item in servo_mapping:
-                        payload_key = item["payload_key"]
-                        if payload_key not in servos:
-                            continue
-                        joint_angles[item["raw_index"]] = self._angle_to_raw_value(
-                            item["clamp_key"], servos.get(payload_key), mag=mag
-                        )
-                    frame_payload = {
-                        "action_name": str(frame.get("name") or frame.get("action_name") or f"{display_name} {frame_index + 1}"),
-                        "duration": duration,
-                        "speed": actual_speed,
-                        "image_path": f"action_groups\\{file_stem}.png",
-                        "joint_angles": joint_angles,
-                        "switch_data": 1,
-                        "sync": False,
-                        "type": "motion",
-                        "voice": "",
-                    }
-                    if emoji is not None:
-                        frame_payload["emoji"] = emoji
-                    payload.append(frame_payload)
-            else:
-                servos = data.get("servos") or {}
-                if not isinstance(servos, dict):
-                    return jsonify({"status": "failed", "message": "Invalid servos payload"}), 400
-                try:
-                    duration = float(data.get("duration", 1.0))
-                except (TypeError, ValueError):
-                    duration = 1.0
-                duration = max(0.1, min(duration, 10.0))
-                try:
-                    actual_speed = Magos.resolve_action_speed(data.get("speed"))
-                except ValueError:
-                    return jsonify({"status": "failed", "message": "Invalid action speed"}), 400
-                try:
-                    emoji = Magos.normalize_action_emoji(data.get("emoji"))
-                except ValueError:
-                    return jsonify({"status": "failed", "message": "Invalid action emoji"}), 400
-                joint_angles = self._default_action_joint_angles(mag=mag)
-                for item in servo_mapping:
-                    if item["payload_key"] not in servos:
-                        continue
-                    joint_angles[item["raw_index"]] = self._angle_to_raw_value(
-                        item["clamp_key"], servos.get(item["payload_key"]), mag=mag
-                    )
-                payload = [{
-                    "action_name": display_name or file_stem,
-                    "duration": duration,
-                    "speed": actual_speed,
-                    "image_path": f"action_groups\\{file_stem}.png",
-                    "joint_angles": joint_angles,
-                    "switch_data": 1,
-                    "sync": False,
-                    "type": "motion",
-                    "voice": "",
-                }]
-                if emoji is not None:
-                    payload[0]["emoji"] = emoji
+            if "frames" not in data and "servos" not in data:
+                data["servos"] = self._build_action_group_pose(mag=mag, prefer_robot_data=False)
+            payload, tails = self._prepare_workbench_action(data, f"{file_stem}.json", mag)
+            if any(tails):
+                raise ValueError("工作台角度文件仅保存 1～6 号舵机")
+            payload["name"] = display_name
+            start_delay = payload["start_delay"]
 
             actions_dir = self._persistent_actions_group_dir()
             os.makedirs(actions_dir, exist_ok=True)
@@ -3583,8 +3567,7 @@ class FlaskApp:
                     "message": "已经存在该动作，是否覆盖？",
                 }), 409
 
-            # The persisted protocol shape is the same object formerly passed to json.dump({"start_delay": start_delay, "frames": payload}, ...).
-            write_json_atomic(file_path, {"start_delay": start_delay, "frames": payload})
+            write_json_atomic(file_path, payload)
             selectable = self._coerce_action_group_selectable(data.get("selectable"), True)
             self._upsert_user_action_group_registry(
                 file_stem, action_name, selectable=selectable
@@ -3610,7 +3593,7 @@ class FlaskApp:
                     "start_delay": start_delay,
                 }
             )
-        except ValueError as e:
+        except (ValueError, OverflowError) as e:
             return jsonify({"status": "failed", "message": str(e)}), 400
         except Exception as e:
             print(f"Create action group failed: {e}")
@@ -3651,7 +3634,9 @@ class FlaskApp:
                         content = json.load(f)
                 except Exception:
                     continue
-                if not self._validate_action_group_motion_payload(content):
+                try:
+                    content, _ = self._normalize_action_group(content, f"{action_id}.json", preserve_raw=True)
+                except ValueError:
                     continue
                 bundle.append(
                     {
@@ -3688,7 +3673,7 @@ class FlaskApp:
                         continue
                     try:
                         raw = storage.read()
-                        content = json.loads(raw.decode("utf-8"))
+                        content = json.loads(raw.decode("utf-8-sig"))
                     except Exception as parse_exc:
                         errors.append(
                             {"file": storage.filename, "message": str(parse_exc)}
@@ -3696,7 +3681,9 @@ class FlaskApp:
                         continue
                     try:
                         display_name = action_id
-                        if (
+                        if isinstance(content, dict):
+                            display_name = str(content.get("name") or action_id).strip() or action_id
+                        elif (
                             isinstance(content, list)
                             and content
                             and isinstance(content[0], dict)
@@ -3786,16 +3773,15 @@ class FlaskApp:
             )
             if not os.path.isfile(file_path):
                 return jsonify({"status": "failed", "message": "Action group not found"}), 404
-            with open(file_path, "r", encoding="utf-8") as f:
-                content = json.load(f)
+            with open(file_path, "r", encoding="utf-8-sig") as f:
+                payload = json.load(f)
+            _, mag = self._resolve_action_group_slot_magos(request.args.get("slot"), "A")
             try:
-                start_delay, content = Magos.parse_action_group_payload(content)
-            except ValueError:
-                return jsonify({"status": "failed", "message": "Invalid action group content"}), 422
-            if not content:
-                return jsonify({"status": "failed", "message": "Invalid action group content"}), 422
-            if not self._validate_action_group_motion_payload(content):
-                return jsonify({"status": "failed", "message": "Invalid action group content"}), 422
+                group, _ = self._normalize_action_group(payload, f"{normalized_id}.json", mag, preserve_raw=True)
+                if isinstance(group, list):
+                    group = {"frames": group}
+            except ValueError as error:
+                return jsonify({"status": "failed", "message": str(error)}), 422
 
             registry = self._load_action_group_registry()
             registry_items = registry.get("items") if isinstance(registry, dict) else []
@@ -3807,47 +3793,13 @@ class FlaskApp:
                 ),
                 None,
             )
-            mapping = self._action_group_servo_mapping()
-            frames = []
-            for index, item in enumerate(content):
-                if not isinstance(item, dict):
-                    continue
-                raw_angles = item.get("joint_angles") or []
-                servos = {}
-                for servo in mapping:
-                    raw_index = servo["raw_index"]
-                    raw_value = raw_angles[raw_index] if raw_index < len(raw_angles) else 500
-                    servos[servo["payload_key"]] = self._raw_to_angle_value(
-                        servo["clamp_key"], raw_value, mag=getattr(self, "magos", None)
-                    )
-                frame_payload = {
-                        "id": f"{normalized_id}-{index}",
-                        "name": str(item.get("action_name") or f"动作 {index + 1}"),
-                        "duration": item.get("duration", 1),
-                        "servos": servos,
-                        "joint_angles_unit": "degree",
-                    }
-                emoji = Magos.normalize_action_emoji(item.get("emoji"))
-                if emoji is not None:
-                    frame_payload["emoji"] = emoji
-                frames.append(frame_payload)
-            if not frames:
-                return jsonify({"status": "failed", "message": "No valid action frames"}), 422
-
-            first_name = str(content[0].get("action_name") or normalized_id).strip()
-            display_name = str((registry_item or {}).get("name") or first_name or normalized_id).strip()
-            return jsonify(
-                {
-                    "status": "success",
-                    "id": normalized_id,
-                    "name": display_name,
-                    "factory": registry_item is None,
-                    "deletable": registry_item is not None,
-                    "mtime": int(os.path.getmtime(file_path) * 1000),
-                    "start_delay": start_delay,
-                    "frames": frames,
-                }
-            )
+            first_name = group.get("name") or group["frames"][0].get("action_name") or normalized_id
+            display_name = str((registry_item or {}).get("name") or first_name).strip()
+            return jsonify({
+                **group, "status": "success", "id": normalized_id, "name": display_name,
+                "factory": registry_item is None, "deletable": registry_item is not None,
+                "mtime": int(os.path.getmtime(file_path) * 1000),
+            })
         except json.JSONDecodeError:
             return jsonify({"status": "failed", "message": "Invalid action group JSON"}), 422
         except Exception as e:
@@ -4546,8 +4498,12 @@ class FlaskApp:
                         super().__init__(daemon=True)
                         self.idx = idx
                         self.fn = fn
+                        self.context = copy_context()
 
                     def run(self):
+                        self.context.run(self._run_branch)
+
+                    def _run_branch(self):
                         if not task_mgr.check_status():
                             return
                         try:
@@ -4579,6 +4535,8 @@ class FlaskApp:
                         if kind == "stopped":
                             raise SystemExit(str(err) or "Task stopped by user")
                     first = errors[0]
+                    if isinstance(first[2], (ble_angle.MotionProtocolError, ble_notes.NoteProtocolError)):
+                        raise first[2]
                     raise RuntimeError(
                         f"Parallel branch {first[1]} failed: {first[2]}"
                     )
@@ -4615,12 +4573,19 @@ class FlaskApp:
             env["magos_parallel_wait_all"] = magos_parallel_wait_all
             env["program_end_all"] = program_end_all
 
+            workers = [getattr(robot, "BLE_worker", None) for robot in magos_source.values()]
+            tickets = {worker: worker.capture_write() for worker in workers if isinstance(worker, BLE.BLEWorker)}
+            context = BLE.program_write_tickets.set(tickets)
             try:
                 exec(execution_to_run, env)
             except SystemExit:
                 print(f"[{source}] code execution stopped by user")
+            except (ble_angle.MotionProtocolError, ble_notes.NoteProtocolError):
+                raise
             except Exception as e:
                 print(f"[{source}] code execution error: {e}")
+            finally:
+                BLE.program_write_tickets.reset(context)
 
             return "".join(output_lines)
 
@@ -5169,26 +5134,28 @@ class FlaskApp:
     def _frozen_exe_music_manifest_path(self):
         if not getattr(sys, "frozen", False):
             return ""
-        exe_dir = os.path.dirname(sys.executable)
-        if not exe_dir:
-            return ""
-        return os.path.join(exe_dir, "data.json")
+        from HttpServer.mylib import data_paths
+
+        return data_paths.data_json_path()
 
     def _ensure_frozen_exe_music_manifest_seed(self):
-        """冻结运行时确保 exe 旁存在 data.json，使 BLE 写入与 HTTP 读取指向同一文件。"""
+        """冻结运行时确保数据根存在 data.json，使 BLE 写入与 HTTP 读取指向同一文件。"""
         target = self._frozen_exe_music_manifest_path()
         if not target or os.path.exists(target):
             return
         try:
+            parent = os.path.dirname(target)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
             seed = {"music": [], "music_by_slot": {}}
             with open(target, "w", encoding="utf-8") as handle:
                 json.dump(seed, handle, ensure_ascii=False, indent=4)
-            print(f"[Music] Seeded exe-dir manifest: {target}")
+            print(f"[Music] Seeded data-root manifest: {target}")
         except Exception as exc:
-            print(f"[Music] Failed to seed exe-dir manifest ({target}): {exc}")
+            print(f"[Music] Failed to seed data-root manifest ({target}): {exc}")
 
     def _ensure_persistent_actions_dir_seeded(self):
-        """Frozen 模式下首启把出厂 _MEI/HttpServer/actions_group/*.json 缺名补入 exe_dir/actions_group/，
+        """Frozen 模式下首启把出厂 _MEI/HttpServer/actions_group/*.json 缺名补入数据根 actions_group/，
         同名一律不覆盖，保护用户已有/已改文件。源码模式直接跳过。"""
         if not getattr(sys, "frozen", False):
             return
@@ -5227,9 +5194,9 @@ class FlaskApp:
         runtime_path = os.path.join(repo_root, "magos_runtime", "data.json")
 
         if getattr(sys, "frozen", False):
-            exe_dir = os.path.dirname(sys.executable)
-            if exe_dir:
-                paths.append(os.path.join(exe_dir, "data.json"))
+            from HttpServer.mylib import data_paths
+
+            paths.append(data_paths.data_json_path())
             paths.append(runtime_path)
             paths.append(static_path)
         else:
@@ -6753,11 +6720,10 @@ class FlaskApp:
     def BLE_init_(self):
         self.loop = asyncio.new_event_loop()
         threading.Thread(target=self.loop.run_forever, daemon=True).start()
-        slots = getattr(self, "ROBOT_SLOTS", tuple("ABCDEF"))
         data_json_path = self._music_data_json_path()
         self._ble_handles.clear()
         self._ble_workers.clear()
-        for s in slots:
+        for s in self.ROBOT_SLOTS:
             handle = BLE.BLEController(
                 data_json_path=data_json_path,
                 slot_id=s,

@@ -12,14 +12,14 @@ def programs_dir(root: str | os.PathLike[str] | None = None) -> Path:
     """Return the user-writable Blockly export directory.
 
     Source runs keep files under HttpServer/blockly_programs.  Frozen builds
-    keep them beside the executable so PyInstaller's temporary extraction
-    directory is never used as user storage.
+    keep them under the LocalAppData data root (see data_paths).
     """
     if root is not None:
         return Path(root)
     if getattr(sys, "frozen", False):
-        executable_dir = Path(sys.executable).resolve().parent
-        return executable_dir / "blockly_programs"
+        from HttpServer.mylib import data_paths
+
+        return Path(data_paths.blockly_programs_dir())
     return Path(__file__).resolve().parents[1] / "blockly_programs"
 
 

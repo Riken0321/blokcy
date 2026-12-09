@@ -1,12 +1,17 @@
 import os
 import sys
 
-from HttpServer.myFlask import FlaskApp
+if getattr(sys, "frozen", False):
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 PORT = int(os.environ.get("MAGOS_PORT", "5500"))
 
 
 def _run_browser_mode():
+    from HttpServer.myFlask import FlaskApp
     # MAGOS_HOST 优先；默认可被局域网访问（0.0.0.0）。仅本机时可设 MAGOS_HOST=127.0.0.1
     host = os.environ.get("MAGOS_HOST", "0.0.0.0")
     open_browser = not os.environ.get("NO_BROWSER")
@@ -21,4 +26,13 @@ def _run_browser_mode():
 
 
 if __name__ == "__main__":
-    _run_browser_mode()
+    try:
+        _run_browser_mode()
+    except Exception:
+        if getattr(sys, "frozen", False):
+            import traceback
+            log_dir = os.path.join(os.path.expanduser("~"), "magosServerLog")
+            os.makedirs(log_dir, exist_ok=True)
+            with open(os.path.join(log_dir, "startup-error.log"), "a", encoding="utf-8") as log_file:
+                traceback.print_exc(file=log_file)
+        raise

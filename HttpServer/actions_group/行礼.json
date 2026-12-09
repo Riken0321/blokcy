@@ -1,49 +1,15 @@
 {
-  "start_delay": 0.0,
+  "name": "行礼",
+  "joint_angles_unit": "degree",
+  "servo_ids": [0, 1, 2, 3, 4, 5],
+  "start_delay": 1,
+  "default_emoji": 0,
   "frames": [
-    {
-      "action_name": "行礼 1",
-      "duration": 1.0,
-      "speed": 300,
-      "joint_angles": [
-        720,
-        240,
-        420,
-        420,
-        790,
-        230,
-        790,
-        420,
-        510,
-        500
-      ],
-      "switch_data": 1,
-      "sync": false,
-      "type": "motion",
-      "voice": "",
-      "emoji": 2
-    },
-    {
-      "action_name": "行礼 2",
-      "duration": 1.0,
-      "speed": 300,
-      "joint_angles": [
-        720,
-        240,
-        420,
-        420,
-        790,
-        230,
-        660,
-        420,
-        510,
-        500
-      ],
-      "switch_data": 1,
-      "sync": false,
-      "type": "motion",
-      "voice": "",
-      "emoji": 2
-    }
+    {"duration": 1.5, "speed": 300, "joint_angles": [90, 90, 90, 90, 90, 90]},
+    {"duration": 1.5, "speed": 300, "joint_angles": [0, 14, 2, 37, 0, 164], "emoji": 2},
+    {"duration": 1.5, "speed": 300, "joint_angles": [90, 90, 90, 90, 90, 90]},
+    {"duration": 1.5, "speed": 300, "joint_angles": [17, 0, 164, 7, 0, 0]},
+    {"duration": 1.5, "speed": 300, "joint_angles": [90, 90, 90, 90, 90, 90]},
+    {"duration": 1, "speed": 300, "joint_angles": [44, 5, 38, 33, 10, 43]}
   ]
 }

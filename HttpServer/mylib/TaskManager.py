@@ -2,6 +2,12 @@ import threading
 import time
 import ctypes
 import inspect
+from contextvars import ContextVar
+
+from HttpServer.mylib.ble_angle import MotionProtocolError
+from HttpServer.mylib.ble_notes import NoteProtocolError
+
+task_stop_signal = ContextVar("task_stop_signal", default=None)
 
 class TaskManager:
     _instance = None
@@ -16,96 +22,113 @@ class TaskManager:
 
     def _init(self):
         self.current_thread = None
+        self._state_lock = threading.Lock()
+        self._reset_in_progress = False
         self.pause_event = threading.Event()
         self.stop_event = threading.Event()
         self.pause_event.set() # 初始状态为非暂停（set为True表示放行）
         self.is_running = False
         self.status_code = "idle" # 新增状态码：idle, running, paused, done, error
+        self.motion_error = ""
 
     def start_task(self, target_func, *args, **kwargs):
         """启动新任务，如果已有任务在运行，先停止它"""
         self.stop_task()
-        
-        # 重置状态
-        self.stop_event.clear()
-        self.pause_event.set() # 确保开始时是不暂停的
-        self.is_running = True
-        self.status_code = "running" # 状态变更为 running
-        
-        # 创建新线程
-        self.current_thread = threading.Thread(
-            target=self._run_wrapper,
-            args=(target_func,) + args,
-            kwargs=kwargs,
-            daemon=True
-        )
-        self.current_thread.start()
+        with self._state_lock:
+            if self._reset_in_progress:
+                return False
+            self.stop_event.set()
+            self.stop_event = threading.Event()
+            self.pause_event.set()
+            self.is_running = True
+            self.status_code = "running"
+            self.motion_error = ""
+            self.current_thread = threading.Thread(
+                target=self._run_wrapper,
+                args=(self.stop_event, target_func, args, kwargs),
+                daemon=True,
+            )
+            self.current_thread.start()
         return True
 
-    def _run_wrapper(self, target_func, *args, **kwargs):
+    def _run_wrapper(self, stop_event, target_func, args, kwargs):
+        context = task_stop_signal.set(stop_event)
+        status = "done"
+        motion_error = ""
         try:
             target_func(*args, **kwargs)
-            # 正常执行完毕，状态设为 done
-            self.status_code = "done"
         except SystemExit:
             print("任务被强制终止")
-            self.status_code = "idle" # 强制终止归为 idle
+            status = "idle"
         except Exception as e:
             print(f"任务执行出错: {e}")
-            self.status_code = "error" # 出错设为 error
+            status = "error"
+            if isinstance(e, (MotionProtocolError, NoteProtocolError)):
+                motion_error = str(e)
         finally:
-            # 只有当当前线程是自己时才重置状态，防止stop_task在启动新任务时把新任务的状态重置了
-            # 但在这里，只要线程结束，我们就可以认为任务结束了。
-            # 为了配合前端状态轮询，我们需要一个更准确的状态标志。
-            # 简单的 is_running 可能在任务刚结束但前端还没轮询时就变回 False 了。
-            self.is_running = False
-            self.current_thread = None
+            task_stop_signal.reset(context)
+            with self._state_lock:
+                if self.current_thread is threading.current_thread():
+                    self.status_code = "idle" if stop_event.is_set() else status
+                    self.motion_error = "" if stop_event.is_set() else motion_error
+                    self.is_running = False
+                    self.current_thread = None
 
     def pause_task(self):
         """暂停当前任务"""
-        if self.is_running:
-            self.pause_event.clear() # 设置为False，阻塞wait
-            self.status_code = "paused" # 更新状态码
-            print("任务已暂停")
+        with self._state_lock:
+            if not self.is_running:
+                return False
+            self.pause_event.clear()
+            self.status_code = "paused"
             return True
-        return False
 
     def resume_task(self):
         """恢复当前任务"""
-        if self.is_running:
-            self.pause_event.set() # 设置为True，放行
-            self.status_code = "running" # 更新状态码
-            print("任务已恢复")
+        with self._state_lock:
+            if not self.is_running:
+                return False
+            self.pause_event.set()
+            self.status_code = "running"
             return True
-        return False
 
     def stop_task(self):
         """停止当前任务"""
-        if self.is_running and self.current_thread:
-            print("正在停止任务...")
-            self.stop_event.set() # 设置停止标志
-            self.pause_event.set() # 确保暂停的任务能继续运行以响应停止
-            
-            # 尝试强制终止线程（仅作为最后的手段，优先依赖check_status）
-            # self._async_raise(self.current_thread.ident, SystemExit)
-            
-            # 等待线程结束，设置超时防止死锁
-            if self.current_thread and self.current_thread.is_alive():
-                self.current_thread.join(timeout=2.0)
-            
+        with self._state_lock:
+            thread = self._request_stop_locked()
+        if thread and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        return thread is not None
+
+    def _request_stop_locked(self):
+        thread = self.current_thread if self.is_running else None
+        self.stop_event.set()
+        self.pause_event.set()
+        if thread:
             self.is_running = False
-            self.status_code = "idle" # 停止后设为 idle
-            self.current_thread = None
-            print("任务已停止")
+            self.status_code = "idle"
+        return thread
+
+    def begin_reset(self):
+        with self._state_lock:
+            if self._reset_in_progress:
+                return False
+            self._reset_in_progress = True
+            self._request_stop_locked()
+            self.motion_error = ""
             return True
-        return False
+
+    def finish_reset(self):
+        with self._state_lock:
+            self._reset_in_progress = False
 
     def check_status(self):
         """
         在耗时操作中调用此方法，用于响应暂停和停止
         返回: True 继续执行, False 应停止执行
         """
-        if self.stop_event.is_set():
+        stop_event = task_stop_signal.get() or self.stop_event
+        if stop_event.is_set():
             # 抛出异常以中断执行流，或者返回False由调用者处理
             # 这里选择返回False，由调用者决定如何退出
             return False
@@ -114,7 +137,7 @@ class TaskManager:
         self.pause_event.wait()
         
         # 再次检查停止，因为在暂停期间可能被停止
-        if self.stop_event.is_set():
+        if stop_event.is_set():
             return False
             
         return True

@@ -12,8 +12,6 @@ DEFAULT_PREFS = {"first_experience_on_launch": False}
 
 
 def _default_base_dir():
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parents[4]
 
 
@@ -22,7 +20,9 @@ def prefs_path(base_dir=None):
     if base_dir is not None:
         return Path(base_dir) / "magos_runtime" / PREFS_FILENAME
     if getattr(sys, "frozen", False):
-        return _default_base_dir() / PREFS_FILENAME
+        from HttpServer.mylib import data_paths
+
+        return Path(data_paths.ui_prefs_path())
     return _default_base_dir() / "magos_runtime" / PREFS_FILENAME
 
 

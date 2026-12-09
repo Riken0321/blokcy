@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 from typing import Any, Dict, Optional
+from HttpServer.mylib.ble_console import write_gatt_with_console
 
 
 logger = logging.getLogger("MusicTransfer")
@@ -395,7 +396,9 @@ class MusicTransferManager:
                 raise ValueError(f"Packet seq out of range: {seq}")
             packet = sector_index.to_bytes(2, "big") + bytes([seq]) + chunk
             try:
-                await client.write_gatt_char(MUSIC_DATA_CHAR_UUID, packet, response=False)
+                await write_gatt_with_console(
+                    client, MUSIC_DATA_CHAR_UUID, packet, target="音乐", response=False
+                )
             except Exception as exc:
                 if self._is_invalid_arg_error(exc):
                     # WinRT E_INVALIDARG usually means the payload is larger than
@@ -453,7 +456,9 @@ class MusicTransferManager:
         frame.append(len(params) & 0xFF)
         frame.extend(params)
         frame.extend(b"\x0D\x0A")
-        await client.write_gatt_char(MUSIC_CMD_CHAR_UUID, bytes(frame), response=True)
+        await write_gatt_with_console(
+            client, MUSIC_CMD_CHAR_UUID, bytes(frame), target="音乐", response=True
+        )
 
     def _resolve_packet_payload_size(self, client) -> int:
         """
