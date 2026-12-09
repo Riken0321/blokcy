@@ -4,6 +4,7 @@ import struct
 import logging
 import os
 from bleak import BleakClient
+from HttpServer.mylib.ble_console import write_gatt_with_console
 
 # 配置日志
 logger = logging.getLogger("MagosOTA")
@@ -184,7 +185,9 @@ class MagosOTAManager:
         last_exc = None
         for attempt in range(1, max_attempts + 1):
             try:
-                await self.client.write_gatt_char(COMMAND_CHAR_UUID, packet, response=True)
+                await write_gatt_with_console(
+                    self.client, COMMAND_CHAR_UUID, packet, target="OTA", response=True
+                )
                 return
             except Exception as e:
                 last_exc = e
@@ -376,7 +379,9 @@ class MagosOTAManager:
             packet = header + chunk
             
             try:
-                await self.client.write_gatt_char(RECV_FW_CHAR_UUID, packet, response=False)
+                await write_gatt_with_console(
+                    self.client, RECV_FW_CHAR_UUID, packet, target="OTA", response=False
+                )
             except Exception as e:
                 logger.error(f"Write failed: {e}")
                 return False, None
@@ -398,7 +403,9 @@ class MagosOTAManager:
         
         try:
             # 最后一包盲发，然后等待 ACK
-            await self.client.write_gatt_char(RECV_FW_CHAR_UUID, end_packet, response=False)
+            await write_gatt_with_console(
+                self.client, RECV_FW_CHAR_UUID, end_packet, target="OTA", response=False
+            )
         except Exception as e:
             logger.error(f"End packet write failed: {e}")
             return False, None

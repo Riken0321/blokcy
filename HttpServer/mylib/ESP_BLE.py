@@ -1,5 +1,6 @@
 import asyncio
 from bleak import BleakClient
+from HttpServer.mylib.ble_console import write_gatt_with_console
 
 # BLE配置
 DEVICE_ADDR = "24:0A:C4:86:6C:DD"
@@ -39,7 +40,7 @@ class ESP32PeripheralProtocol:
         frame.append(device_addr)
         frame.append(0x00)  # 数据长度0
         frame.extend(self.FOOTER)
-        await self.client.write_gatt_char(RX_UUID, frame)
+        await write_gatt_with_console(self.client, RX_UUID, frame, target="ESP32")
     
     async def write_single(self, device_addr, data):
         """控制单个设备"""
@@ -50,7 +51,7 @@ class ESP32PeripheralProtocol:
         frame.append(len(data))
         frame.extend(data)
         frame.extend(self.FOOTER)
-        await self.client.write_gatt_char(RX_UUID, frame)
+        await write_gatt_with_console(self.client, RX_UUID, frame, target="ESP32")
     
     async def read_multiple(self, device_addrs):
         """批量读取设备状态"""
@@ -61,7 +62,7 @@ class ESP32PeripheralProtocol:
         frame.append(len(device_addrs))
         frame.extend(device_addrs)
         frame.extend(self.FOOTER)
-        await self.client.write_gatt_char(RX_UUID, frame)
+        await write_gatt_with_console(self.client, RX_UUID, frame, target="ESP32")
     
     async def write_multiple(self, commands):
         """
@@ -84,7 +85,7 @@ class ESP32PeripheralProtocol:
             frame.extend(data)
         
         frame.extend(self.FOOTER)
-        await self.client.write_gatt_char(RX_UUID, frame)
+        await write_gatt_with_console(self.client, RX_UUID, frame, target="ESP32")
     
     def _notification_handler(self, sender, data: bytearray):
         self.buffer.extend(data)

@@ -1,8 +1,11 @@
 import threading
 import time
 from threading import Thread
+from contextvars import copy_context
+from concurrent.futures import TimeoutError as FutureTimeout
 
-from HttpServer.mylib import robot_data, BLE, ESP_BLE
+from HttpServer.mylib import robot_data, BLE, ESP_BLE, action_groups, ble_angle, ble_notes
+from HttpServer.mylib.TaskManager import task_stop_signal
 import asyncio
 import json
 import os
@@ -23,6 +26,7 @@ actions_group_path = os.path.join(http_server_dir, "actions_group")
 
 GLOBAL_SERVO_SPEED_UI_DEFAULT = 30
 MOTION_FRAME_SETTLE_SECONDS = 0.3
+MOTION_RESULT_TIMEOUT = 9.0  # Bound the wait for the queued GATT write.
 _global_servo_speed_ui = GLOBAL_SERVO_SPEED_UI_DEFAULT
 _global_servo_speed_lock = threading.Lock()
 
@@ -93,6 +97,13 @@ def parse_action_group_payload(payload):
     raise ValueError("action group payload must be an array or object")
 
 
+def interpolate_servo_position(angle, calibration):
+    minimum_angle_position, midpoint, maximum_angle_position = calibration
+    if angle <= 90:
+        return minimum_angle_position + (midpoint - minimum_angle_position) * (angle / 90)
+    return midpoint + (maximum_angle_position - midpoint) * ((angle - 90) / 90)
+
+
 def normalize_action_emoji(value=None):
     """Return an optional action-face id; missing/null/empty means unchanged."""
     if value is None or value == "":
@@ -140,11 +151,11 @@ RESET_INITIAL_POSITIONS = [
 
 
 def resolve_actions_group_dir():
-    """运行时可写的动作组目录；frozen 时与 exe 同目录，避免读 _MEI 临时路径。"""
+    """运行时可写的动作组目录；frozen 时落到 LocalAppData 数据根，避免读 _MEI。"""
     if getattr(sys, "frozen", False):
-        exe_dir = os.path.dirname(sys.executable)
-        if exe_dir:
-            return os.path.join(exe_dir, "actions_group")
+        from HttpServer.mylib import data_paths
+
+        return data_paths.actions_group_dir()
     return actions_group_path
 
 
@@ -269,6 +280,8 @@ class MagosRobot:
     def __init__(self, _BLE_worker, _task_manager=None, slot_id="A"):
         self.BLE_worker = _BLE_worker
         self.slot_id = str(slot_id or "A").strip().upper() or "A"
+        self._servo_speed_ui = None
+        self._servo_speed_lock = threading.Lock()
         self.task_manager = _task_manager  # 注入任务管理器
         self.index_mapping = {
             # 0: 3,  # 界面右手 -> 实际左手
@@ -328,9 +341,10 @@ class MagosRobot:
 
     def _schedule_reset_torque_unlock(self):
         timer = None
+        context = copy_context()
         timer = threading.Timer(
             RESET_TORQUE_UNLOCK_DELAY_SEC,
-            lambda: self._run_reset_torque_unlock(timer),
+            lambda: context.run(self._run_reset_torque_unlock, timer),
         )
         timer.daemon = True
         with self._reset_unlock_timer_lock:
@@ -374,67 +388,44 @@ class MagosRobot:
     # 复位逻辑
     def handle_reset(self):
         """处理复位逻辑，强制停止当前任务并复位舵机"""
-        # 连续复位只保留最后一次：新复位开始时先取消上次尚未触发的解锁。
         self._cancel_reset_torque_unlock()
-
-        # 复位开始，锁定电量
-        if self.BLE_worker:
-            self.BLE_worker.set_battery_update_pause(True)
-
-        initial_positions = list(RESET_INITIAL_POSITIONS)
-        duration = 1.0 # 复位动作耗时1秒
-        
-        # 如果有正在运行的任务，先强制停止它
-        if self.task_manager and self.task_manager.is_running:
-             print("[SYSTEM] 发现正在运行的任务，正在停止...")
-             self.task_manager.stop_task()
-             # 给一点时间让线程退出
-             time.sleep(0.5)
-
+        worker = self.BLE_worker
+        if not worker:
+            return
+        controller = worker.ble_handle
+        existing = BLE.reset_write_ticket.get()
+        owns_ticket = existing is None or existing[0] is not controller
+        ticket = controller.reserve_reset() if owns_ticket else existing
+        context = BLE.reset_write_ticket.set(ticket)
+        completed = False
         try:
-            # 简单复位：直接发送目标位置，避免调用 _execute_motion_frame 导致在停止状态下直接返回而不执行
+            worker.set_battery_update_pause(True)
             print("[SYSTEM] 执行快速复位...")
-            
-            if self.BLE_worker:
-                bulk_list = []
-                # 获取舵机基地址，默认为1
-                base_addr = getattr(self.BLE_worker, 'DEV_SERVO_BASE', 1)
-                
-                # 设定复位速度 (步/s)，假设最大行程1000，1秒完成，则速度约1000。保守取800。
-                reset_speed = 800
-                
-                for i, angle in enumerate(initial_positions):
-                     actual_index = self.index_mapping.get(i, i)
-                     
-                     # 构建 4 字节数据: 角度(2B) + 速度(2B)
-                     angle_bytes = int(angle).to_bytes(2, "little")
-                     speed_bytes = int(reset_speed).to_bytes(2, "little")
-                     data = list(angle_bytes + speed_bytes)
-                     
-                     # 加上基地址偏移
-                     bulk_list.append((actual_index + base_addr, data))
-                
-                self.BLE_worker.write_multiple(bulk_list)
-                
-                # 增加短暂延时，避免指令冲突
-                time.sleep(0.2)
-                
-                # 关闭音乐
-                self.stop_background_audio()
-                
-                time.sleep(duration) # 给一点时间让舵机归位
-                self.apply_reset_positions_to_cache()
-                self._schedule_reset_torque_unlock()
-        except Exception as e:
-            print(f"[SYSTEM] 复位过程中舵机控制出错: {e}")
+            try:
+                commands = [
+                    (self.index_mapping.get(index, index) + worker.DEV_SERVO_BASE, raw)
+                    for index, raw in enumerate(RESET_INITIAL_POSITIONS)
+                ]
+                self._send_raw_positions(commands, 800, ticket)
+            except Exception:
+                if worker.write_is_current(ticket):
+                    try:
+                        self._wait_for_motion(self.stop_background_audio())
+                    except Exception as exc:
+                        print(f"[SYSTEM] slot={self.slot_id} 关闭音乐失败：{exc}", flush=True)
+                raise
 
-        # 3. 状态变更 (如果需要修改全局 status，需确认 status 定义位置，这里假设在 RobotData 或自身属性中)
-        # self.status = 0 # IDLE
-        
-        # 复位结束，恢复电量更新（延迟3秒）
-        if self.BLE_worker:
-            self.BLE_worker.set_battery_update_pause(False, duration=3.0)
-        
+            time.sleep(0.2)
+            self._wait_for_motion(self.stop_background_audio())
+            time.sleep(1.0)
+            self._check_motion_ticket(ticket)
+            self._schedule_reset_torque_unlock()
+            completed = True
+        finally:
+            BLE.reset_write_ticket.reset(context)
+            if owns_ticket:
+                controller.release_reset(ticket, invalidate=not completed)
+            worker.set_battery_update_pause(False, duration=3.0)
         print("[SYSTEM] 复位指令发送完毕，系统已回到 IDLE 状态。")
 
     # 设置AI智能体ID
@@ -514,11 +505,11 @@ class MagosRobot:
     def _music_manifest_paths(self):
         paths = []
 
-        # Packaged mode: data.json is expected beside the executable.
+        # Packaged mode: writable manifest under LocalAppData data root.
         if getattr(sys, "frozen", False):
-            exe_dir = os.path.dirname(sys.executable)
-            if exe_dir:
-                paths.append(os.path.join(exe_dir, "data.json"))
+            from HttpServer.mylib import data_paths
+
+            paths.append(data_paths.data_json_path())
 
         # Workspace runtime fallback: <repo_root>/magos_runtime/data.json
         repo_root = os.path.dirname(os.path.dirname(os.path.dirname(http_server_dir)))
@@ -692,6 +683,26 @@ class MagosRobot:
                 f"chunks={len(chunks)}"
             )
 
+    def play_note(self, note_ids):
+        if not self.BLE_worker or not self.BLE_worker.is_connected():
+            raise ble_notes.NoteProtocolError(f"机位 {self.slot_id} 未连接")
+        future = self.BLE_worker.write_notes(note_ids)
+        try:
+            sent = future.result(timeout=ble_notes.WRITE_TIMEOUT_SECONDS)
+        except FutureTimeout as error:
+            future.cancel()
+            raise ble_notes.NoteProtocolError(f"机位 {self.slot_id} 的音符指令写入超时") from error
+        except ble_notes.NoteProtocolError:
+            raise
+        except Exception as error:
+            raise ble_notes.NoteProtocolError(f"机位 {self.slot_id} 的音符指令写入失败：{error}") from error
+        if not sent:
+            stop_signal = task_stop_signal.get()
+            if stop_signal is not None and stop_signal.is_set():
+                raise SystemExit("Task stopped")
+            raise ble_notes.NoteProtocolError(f"机位 {self.slot_id} 的连接或任务已变更，音符指令已取消")
+        return sent
+
     # 播放背景音乐
     def play_background_audio(self, music_name):
         if not self.BLE_worker or not self.BLE_worker.is_connected():
@@ -705,7 +716,7 @@ class MagosRobot:
     # 暂停背景音乐
     def stop_background_audio(self):
         print("关闭音乐")
-        self.BLE_worker.write_background_voice(0xFF)
+        return self.BLE_worker.write_background_voice(0xFF)
 
     # 删除背景音乐（按文件名）
     def delete_background_audio(self, music_name, timeout=3.0, wait_ack=True):
@@ -753,111 +764,151 @@ class MagosRobot:
         self.BLE_worker.send_servo_torque_unlock_all()
         return True
 
-    # 设置单个舵机值
+    def set_servo_speed_ui(self, value):
+        ui_speed = normalize_global_servo_speed_ui(value)
+        with self._servo_speed_lock:
+            self._servo_speed_ui = ui_speed
+        return ui_speed
+
+    def get_servo_speed_ui(self):
+        with self._servo_speed_lock:
+            ui_speed = self._servo_speed_ui
+        return get_global_servo_speed_ui() if ui_speed is None else ui_speed
+
+    def get_servo_speed_actual(self):
+        return servo_speed_actual_from_ui(self.get_servo_speed_ui())
+
     def set_robot_server(self, index, angle, speed=None):
-        actual_index = self.index_mapping.get(index, index)  # 获取映射后的索引
-        # 同步动作到机器人
-        v0, v90, v180 = 0, 0, 0
-        if index == 0:
-            v0, v90, v180 = self.ServerClamp["RightHand"]
-        elif index == 1:
-            v0, v90, v180 = self.ServerClamp["RightArm"]
-        elif index == 2:
-            v0, v90, v180 = self.ServerClamp["RightShoulder"]
-        elif index == 3:
-            v0, v90, v180 = self.ServerClamp["LeftHand"]
-        elif index == 4:
-            v0, v90, v180 = self.ServerClamp["LeftArm"]
-        elif index == 5:
-            v0, v90, v180 = self.ServerClamp["LeftShoulder"]
-        elif index == 6:
-            v0, v90, v180 = self.ServerClamp["Header"]
-        else:
-            v0, v90, v180 = self.ServerClamp["Header"]
+        target = max(0, min(180, angle))
+        speed = self.get_servo_speed_actual() if speed is None else min(max(int(speed), 10), 1000)
+        if 0 <= index < ble_angle.SERVO_COUNT:
+            degree = math.floor(target + 0.5)
+            raw = action_groups.angle_to_raw(degree, self.ServerClamp[action_groups.SERVO_CLAMP_KEYS[index]])
+            address = self.index_mapping.get(index, index) + self.BLE_worker.DEV_SERVO_BASE
+            ticket = self.BLE_worker.program_write_ticket()
+            self._send_raw_positions([(address, raw)], speed, ticket)
+            return raw
 
-        targetValue = max(0, min(180, angle))
-
-        if targetValue <= 90:
-            angle = v0 + (v90 - v0) * (targetValue / 90)
-        else:
-            angle = v90 + (v180 - v90) * ((targetValue - 90) / 90)
-        print("目标角度：", targetValue, "目标舵机值：", angle)
-        # 将 new_position 转换为 int16 小端字节数组
+        actual_index = self.index_mapping.get(index, index)
+        raw = int(interpolate_servo_position(target, self.ServerClamp["Header"]))
         try:
-            value = int(angle) & 0xFFFF  # 转为uint16
-
-            servo_addr = actual_index + self.BLE_worker.DEV_SERVO_BASE
-            if speed is None:
-                speed_value = get_global_servo_speed_actual()
-            else:
-                # 遗留第三参按“实际舵机速度”处理，并锁在 10..1000。
-                speed_value = min(max(int(speed), 10), 1000)
-            data_bytes = value.to_bytes(
-                2, byteorder="little", signed=False
-            ) + speed_value.to_bytes(2, byteorder="little", signed=False)
-            self.BLE_worker.write_multiple([(servo_addr, data_bytes)])
-            self.robotData.update_single_angle(int(angle), actual_index)
-            return int(angle)
-            # 增加舵机命令发送反馈
-            # print(f"851已发送命令到舵机 {actual_index}，位置: {angle}")
-        except Exception as e:
-            print(f"发送命令到舵机 {actual_index} 时出错: {str(e)}")
+            address = actual_index + self.BLE_worker.DEV_SERVO_BASE
+            data = raw.to_bytes(2, "little") + speed.to_bytes(2, "little")
+            self.BLE_worker.write_multiple([(address, data)])
+            self.robotData.update_single_angle(raw, actual_index)
+            return raw
+        except Exception as error:
+            print(f"发送命令到舵机 {actual_index} 时出错: {error}")
             self.communication_errors[actual_index] += 1
-
-            # 如果连续错误次数过多，标记为不可用
             if self.communication_errors[actual_index] > self.max_errors:
                 self.working_servos[actual_index] = False
-                # print(f"舵机 {actual_index} 通信失败次数过多，已标记为不可用")
             return None
 
-    # 执行一个动作组
     def animations_start(self, animations_name):
-        # print("蓝牙连接状态:",self.BLE_worker.is_connected())
-        actions_dir = resolve_actions_group_dir()
-
-        if os.path.exists(actions_dir):
-            json_files = [
-                f for f in os.listdir(actions_dir) if f.endswith(".json")
-            ]
-            print("找到的 JSON 文件:", json_files)
-        else:
-            print("错误：actions_group 路径不存在", actions_dir)
-
+        filename = animations_name + ".json"
+        file_path = os.path.join(resolve_actions_group_dir(), filename)
+        ticket = self.BLE_worker.program_write_ticket()
         try:
-            # 锁定电量更新，并在动作结束后延迟 5秒 恢复（等待电压回升）
-            if self.BLE_worker:
-                self.BLE_worker.set_battery_update_pause(True)
-            
-            file_path = os.path.join(actions_dir, animations_name + ".json")
-            with open(file_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                start_delay, frames = parse_action_group_payload(data)
-            if self.task_manager:
-                if not self.task_manager.smart_sleep(start_delay):
-                    raise SystemExit("Task stopped during action start delay")
-            else:
-                time.sleep(start_delay)
-            for i in frames:
-                emoji = normalize_action_emoji(i.get("emoji"))
-                if emoji is not None:
-                    self.change_emoji(emoji)
-                data1 = i["joint_angles"]
-                data2 = i["duration"]
-                self._execute_motion_frame(data1, data2)
-
-            # 动作执行完毕，恢复电量更新（带延迟）
-            if self.BLE_worker:
-                self.BLE_worker.set_battery_update_pause(False, duration=5.0)
-
-            return "None"
-        except Exception as e:
-            print(
-                f"出现错误: {e} (actions_dir={resolve_actions_group_dir()}, "
-                f"file={animations_name}.json)"
+            with open(file_path, "r", encoding="utf-8-sig") as file:
+                payload = json.load(file)
+            group, _ = action_groups.normalize_payload(
+                payload, source=filename, calibration=self.ServerClamp,
+                default_speed=self.get_servo_speed_actual(), raw_output=True,
             )
-            # 出错也要恢复，避免死锁
-            if self.BLE_worker:
-                self.BLE_worker.set_battery_update_pause(False, duration=1.0)
+        except (OSError, ValueError) as error:
+            raise ble_angle.MotionProtocolError(f"机位 {self.slot_id} 无法读取动作 {filename}：{error}") from error
+        self.play_action(group, ticket, source=filename)
+        return "None"
+
+    def preview_servo_angles(self, servos):
+        speed = self.get_servo_speed_actual()
+        commands = [
+            (address, action_groups.angle_to_raw(servos[key], self.ServerClamp[clamp_key]))
+            for address, (key, clamp_key) in enumerate(zip(action_groups.SERVO_KEYS, action_groups.SERVO_CLAMP_KEYS), 1)
+            if key in servos
+        ]
+        return self._send_raw_positions(commands, speed, self.BLE_worker.program_write_ticket())
+
+    def _check_motion_ticket(self, ticket):
+        stop_signal = task_stop_signal.get()
+        if stop_signal is not None and stop_signal.is_set():
+            raise SystemExit("Task stopped")
+        if not self.BLE_worker.write_is_current(ticket):
+            raise ble_angle.MotionProtocolError(f"机位 {self.slot_id} 的连接或任务已变更，动作已停止")
+
+    def _wait_for_motion(self, future):
+        try:
+            result = future.result(timeout=MOTION_RESULT_TIMEOUT)
+        except FutureTimeout as exc:
+            future.cancel()
+            raise ble_angle.MotionProtocolError(f"机位 {self.slot_id} 的蓝牙写入等待超时") from exc
+        if not result:
+            stop_signal = task_stop_signal.get()
+            if stop_signal is not None and stop_signal.is_set():
+                raise SystemExit("Task stopped")
+            raise ble_angle.MotionProtocolError(f"机位 {self.slot_id} 的连接或任务已变更，动作已停止")
+        return result
+
+    def _send_raw_positions(self, commands, speed, ticket):
+        self._check_motion_ticket(ticket)
+        self._cancel_reset_torque_unlock()
+        try:
+            speed_bytes = speed.to_bytes(2, "little")
+            items = [(address, raw.to_bytes(2, "little") + speed_bytes) for address, raw in commands]
+            self._wait_for_motion(self.BLE_worker.write_multiple(items, ticket=ticket))
+        except ble_angle.MotionProtocolError as exc:
+            print(f"[原值动作] {exc}，舵机原值={commands}，速度={speed}", flush=True)
+            raise
+        except Exception as exc:
+            message = f"机位 {self.slot_id} 舵机原值 {commands} 写入失败：{exc}"
+            print(f"[原值动作] {message}，速度={speed}", flush=True)
+            raise ble_angle.MotionProtocolError(message) from exc
+        written_at = time.monotonic()
+        for address, raw in commands:
+            self.robotData.update_single_angle(raw, address - 1)
+        return written_at
+
+    def _wait_action_time(self, seconds):
+        if self.task_manager:
+            if not self.task_manager.smart_sleep(seconds):
+                raise SystemExit("Task stopped")
+        else:
+            time.sleep(seconds)
+
+    def play_action(self, group, ticket, source):
+        self._check_motion_ticket(ticket)
+        self._cancel_reset_torque_unlock()
+        self.BLE_worker.set_battery_update_pause(True)
+        completed = False
+        try:
+            self._wait_action_time(group["start_delay"])
+            frames = group["frames"]
+            for index, frame in enumerate(frames, 1):
+                if self.task_manager and not self.task_manager.check_status():
+                    raise SystemExit("Task stopped")
+                self._check_motion_ticket(ticket)
+                speed = frame["speed"]
+                commands = []
+                for joint, raw in enumerate(frame["joint_angles"]):
+                    mapped = self.index_mapping.get(joint, joint)
+                    if raw is not None and self.working_servos[mapped]:
+                        commands.append((mapped + self.BLE_worker.DEV_SERVO_BASE, raw))
+                emoji = frame.get("emoji", group.get("default_emoji"))
+                if emoji is not None:
+                    self.BLE_worker.write_emoji(emoji, ticket=ticket)
+                print(
+                    f"[原值动作] 机位 {self.slot_id} {source} 第 {index}/{len(frames)} 帧 "
+                    f"舵机原值={commands} 速度={speed}",
+                    flush=True,
+                )
+                written_at = self._send_raw_positions(commands, speed, ticket) if commands else None
+                wait = frame["duration"]
+                if written_at is not None:
+                    wait += MOTION_FRAME_SETTLE_SECONDS - (time.monotonic() - written_at)
+                self._wait_action_time(max(0, wait))
+            completed = True
+        finally:
+            self.BLE_worker.set_battery_update_pause(False, duration=5.0 if completed else 1.0)
 
     # 更新舵机值
     def update_upper_single_angle(self, new_position, index):
@@ -872,96 +923,6 @@ class MagosRobot:
         except Exception as e:
             print(f"获取舵机位置时出错: {e}")
             return None
-
-    # 给下位机发送该信息
-    def _execute_motion_frame(self, angles, duration, speed=None):
-        """给下位机发送该信息"""
-        positions = list(self.get_all_servos_positions())
-        if speed is None:
-            speed = get_global_servo_speed_actual()
-        else:
-            speed = max(10, min(1000, int(round(float(speed)))))
-        frame_delay = max(float(duration), 0.0)
-        print(f"[debug] 初始所有舵机位置: {positions}")
-
-        commands = [
-            (i, angles[i])
-            for i in range(len(angles))
-            if angles[i] is not None and self.working_servos[i]
-        ]
-
-        batch_size = 10
-        max_retries = 3
-
-        for start in range(0, len(commands), batch_size):
-            batch = commands[start : start + batch_size]
-            retry_flags = [0] * len(batch)
-            sent_flags = [False] * len(batch)
-
-            for retry in range(max_retries):
-                bulk_list = []
-
-                for idx, (logic_index, pos) in enumerate(batch):
-                    if sent_flags[idx]:
-                        continue
-
-                    actual_index = self.index_mapping.get(logic_index, logic_index)
-
-                    try:
-                        self.update_upper_single_angle(pos, actual_index + 1)
-
-                        angle_bytes = int(pos).to_bytes(2, "little")
-                        speed_bytes = int(speed).to_bytes(2, "little")
-                        data = list(angle_bytes + speed_bytes)  # 4 字节
-
-                        device_addr = actual_index + 1  # 确保是 1~10 的设备地址
-                        bulk_list.append((device_addr, data))
-
-                        positions[actual_index] = pos
-                        sent_flags[idx] = True
-
-                        print(
-                            f"[batch] 舵机 {actual_index + 1} → 目标 {pos}, 速度 {speed}, 用时 {duration}s"
-                        )
-
-                    except Exception as e:
-                        retry_flags[idx] += 1
-                        print(
-                            f"命令构建失败: 舵机 {actual_index}（第 {retry_flags[idx]} 次）错误：{e}"
-                        )
-                        if retry_flags[idx] >= max_retries:
-                            print(f"舵机 {actual_index} 命令发送失败，跳过")
-                            self.communication_errors[actual_index] += 1
-                            if (
-                                self.communication_errors[actual_index]
-                                > self.max_errors
-                            ):
-                                self.working_servos[actual_index] = False
-                                print(f"舵机 {actual_index} 已标记为不可用")
-                if bulk_list:
-                    try:
-                        self.BLE_worker.write_multiple(bulk_list)
-                        
-                        # 使用 smart_sleep 替代 time.sleep
-                        if self.task_manager:
-                            if not self.task_manager.smart_sleep(MOTION_FRAME_SETTLE_SECONDS):
-                                raise SystemExit("Task stopped")
-                        else:
-                            time.sleep(MOTION_FRAME_SETTLE_SECONDS)
-                            
-                        # await asyncio.sleep(1)
-                    except SystemExit:
-                        raise # 继续向上抛出
-                    except Exception as e:
-                        print(f"[x] 批量发送失败：{e}")
-            
-            # duration 只负责帧间等待；下发速度由本帧 speed 决定。
-            if self.task_manager:
-                if not self.task_manager.smart_sleep(frame_delay):
-                    raise SystemExit("Task stopped")
-            else:
-                time.sleep(frame_delay)
-            # await asyncio.sleep(1)
 
     def test(self, index):
         print(index)

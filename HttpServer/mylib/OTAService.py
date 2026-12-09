@@ -32,7 +32,9 @@ class OTAService:
         self.ble_worker = ble_worker
 
         if getattr(sys, "frozen", False):
-            self.base_dir = os.path.dirname(sys.executable)
+            from HttpServer.mylib import data_paths
+
+            self.base_dir = data_paths.get_data_root()
         else:
             self.base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -76,12 +78,19 @@ class OTAService:
             self._cleanup()
 
     def _resolve_writable_ota_dir(self):
-        candidates = [
-            os.path.join(self.base_dir, "云端OTA"),
-            os.path.join(os.path.expanduser("~"), "magos_runtime", "云端OTA"),
-            os.path.join(os.getcwd(), "magos_runtime", "云端OTA"),
-            os.path.join(tempfile.gettempdir(), "magos_runtime", "云端OTA"),
-        ]
+        candidates = []
+        if getattr(sys, "frozen", False):
+            from HttpServer.mylib import data_paths
+
+            candidates.append(data_paths.ota_cloud_dir())
+        candidates.extend(
+            [
+                os.path.join(self.base_dir, "云端OTA"),
+                os.path.join(os.path.expanduser("~"), "magos_runtime", "云端OTA"),
+                os.path.join(os.getcwd(), "magos_runtime", "云端OTA"),
+                os.path.join(tempfile.gettempdir(), "magos_runtime", "云端OTA"),
+            ]
+        )
 
         for directory in candidates:
             if self._can_write_dir(directory):

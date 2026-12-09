@@ -10,6 +10,13 @@ import shutil
 import threading
 import sys
 import re
+from contextvars import ContextVar
+from HttpServer.mylib import ble_angle, ble_debug, ble_notes
+from HttpServer.mylib.ble_console import write_gatt_with_console
+from HttpServer.mylib.TaskManager import task_stop_signal
+
+reset_write_ticket = ContextVar("reset_write_ticket", default=None)
+program_write_tickets = ContextVar("program_write_tickets", default=None)
 
 # ====== 璁惧閰嶇疆 ======
 # DEVICE_ADDR = "A0:DD:6C:86:47:C2"  # 鏇挎崲涓轰綘鐨凟SP32C3 MAC鍦板潃
@@ -54,10 +61,10 @@ class MusicManager:
 
         candidates = []
         if getattr(sys, "frozen", False):
-            # 与 Flask `_music_manifest_paths` 顺序一致；exe 旁文件由服务端启动时优先创建，避免写入 _MEI 临时目录。
-            exe_dir = os.path.dirname(sys.executable)
-            if exe_dir:
-                candidates.append(os.path.join(exe_dir, "data.json"))
+            # 与 Flask `_music_manifest_paths` 一致；可写根由 data_paths 决定，避免写入 _MEI。
+            from HttpServer.mylib import data_paths
+
+            candidates.append(data_paths.data_json_path())
             candidates.append(runtime_path)
             candidates.append(static_path)
         else:
@@ -243,9 +250,22 @@ class BLEController:
     OP_DEVICE_CONFIG = 0xB5
     TARGET_CONN_INTERVAL = 0x11
     CONTROL_MODE_WRITE_TIMEOUT_SEC = 1.0
+    ANGLE_TIMEOUT_SEC = 2.0
 
     def __init__(self, data_json_path=None, slot_id="A", manifest_lock=None):
         self.client = None
+        self._write_lock = asyncio.Lock()
+        self._write_state_lock = threading.Lock()
+        self._write_generation = 0
+        self._reset_ticket = None
+        self._angle_client = None
+        self._angle_mask = None
+        self._angle_seq = 0
+        self._angle_waiter = None
+        self._note_catalog = ble_notes.NoteCatalog()
+        self._note_query_deadline = None
+        self._note_query_task = None
+        self._bulk_read_callback = None
         self.received_data = bytearray()
         self.is_connected = False
         self.device_name = ""  # 瀛樺偍褰撳墠杩炴帴鐨勮澶囧悕绉?
@@ -686,6 +706,25 @@ class BLEController:
                 return
 
             op_code = self.received_data[2]
+            if op_code == ble_notes.OP_CATALOG:
+                if len(self.received_data) < 5:
+                    return
+                frame_size = 7 + self.received_data[4]
+                if len(self.received_data) < frame_size:
+                    return
+                frame = self.received_data[:frame_size]
+                if frame[-2:] != FOOTER:
+                    self._note_catalog.discard_fragments()
+                    self.received_data.pop(0)
+                    continue
+                del self.received_data[:frame_size]
+                if (
+                    self._note_query_deadline is not None
+                    and frame[3] == ble_notes.TARGET_CATALOG_REPORT
+                    and self._note_catalog.accept(frame[5:-2])
+                ):
+                    self._cancel_note_query()
+                continue
             
             # 鐗规畩澶勭悊锛氱數閲忎俊鎭?(鏃犳牎楠?
             if op_code == self.OP_POWER:
@@ -841,6 +880,21 @@ class BLEController:
             op_type = full_frame[2]
             device_addr = full_frame[3]
             payload = full_frame[5 : 5 + payload_len] if payload_len > 0 else b""
+            if op_type == ble_angle.OP:
+                pending = self._angle_waiter
+                if pending and len(payload) == ble_angle.REPLY_BYTES.get(device_addr):
+                    target, seq, client, waiting = pending
+                    if (
+                        device_addr == target
+                        and int.from_bytes(payload[:2], "little") == seq
+                        and client is self.client
+                        and not waiting.done()
+                    ):
+                        waiting.set_result(bytes(payload))
+                continue
+            if op_type == 0x82 and device_addr == 0xFF and self._bulk_read_callback is not None:
+                self._bulk_read_callback(device_addr, payload)
+                continue
             if op_type in (0x02, 0x04):
                 code = payload[0] if len(payload) > 0 else 0
                 if code != 0:
@@ -979,20 +1033,87 @@ class BLEController:
             print(f"Device not found (address={target_address}, name={target_name})")
             return False
 
-        self.client = BleakClient(device, disconnected_callback=self.on_disconnect)
-        await self.client.connect()
-        # if callback:
-        #     await self.client.start_notify(NOTIFY_UUID, callback)
-        # else:
-        await self.client.start_notify(NOTIFY_UUID, self.notification_handler)
+        self._clear_note_state()
+        client = BleakClient(device, disconnected_callback=self.on_disconnect)
+        self.client = client
+        await client.connect()
+        deadline = time.monotonic() + ble_notes.QUERY_WINDOW_SECONDS
+        if self.client is not client:
+            return False
+        self._note_query_deadline = deadline
 
+        def notify_current(characteristic, data):
+            if self.client is client:
+                self.notification_handler(characteristic, data)
+
+        self.received_data.clear()
+        try:
+            await client.start_notify(NOTIFY_UUID, notify_current)
+        except Exception:
+            if self.client is client:
+                self._clear_note_state()
+            raise
+
+        if self.client is not client or self._note_query_deadline is None:
+            return False
         self.is_connected = True
+        if self.note_list is None and time.monotonic() < deadline:
+            self._note_query_task = asyncio.create_task(self._query_note_catalog(client, deadline))
         resolved_name = self._safe_text(getattr(device, "name", None)) or target_name
         resolved_address = self._normalize_address(getattr(device, "address", None)) or target_address
         self.device_name = resolved_name or resolved_address  # 璁板綍璁惧鍚?
         self.device_address = resolved_address
         print("Connected successfully!")
         return True
+
+    @property
+    def note_list(self):
+        return self._note_catalog.notes
+
+    @property
+    def note_list_pending(self):
+        deadline = self._note_query_deadline
+        return self.note_list is None and deadline is not None and time.monotonic() < deadline
+
+    def _cancel_note_query(self):
+        if self._note_query_task is not None:
+            self._note_query_task.cancel()
+            self._note_query_task = None
+
+    def _clear_note_state(self):
+        self._cancel_note_query()
+        self._note_query_deadline = None
+        self._note_catalog = ble_notes.NoteCatalog()
+
+    async def _query_note_catalog(self, client, deadline):
+        started_at = time.monotonic()
+        spacing = (deadline - started_at) / ble_notes.QUERY_ATTEMPTS
+        for attempt in range(1, ble_notes.QUERY_ATTEMPTS + 1):
+            if self.client is not client or not self.is_connected or self.note_list is not None:
+                return
+            attempt_end = min(started_at + attempt * spacing, deadline)
+            remaining = attempt_end - time.monotonic()
+            if remaining > 0:
+                try:
+                    await asyncio.wait_for(
+                        self._write_note_query(self._capture_write(), attempt_end),
+                        timeout=remaining,
+                    )
+                except Exception:
+                    _ble_logger.debug("Note catalog query failed (slot=%s, attempt=%s)", self.slot_id, attempt, exc_info=True)
+            if attempt < ble_notes.QUERY_ATTEMPTS:
+                delay = attempt_end - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+
+    async def _write_note_query(self, ticket, deadline):
+        async with self._write_lock:
+            if (
+                self._connection_write_is_current(ticket, None)
+                and self.note_list is None
+                and time.monotonic() < deadline
+            ):
+                await self._write_data(ble_notes.QUERY_FRAME, ticket[2], False)
 
     async def BLE_scan(self):
         discovered = None
@@ -1059,9 +1180,16 @@ class BLEController:
 
     def on_disconnect(self, client):
         """鏂紑杩炴帴鍥炶皟"""
+        if client is not self.client:
+            return
         print("Device disconnected!")
         self.reset_battery_state()
-        self.is_connected = False
+        with self._write_state_lock:
+            self.is_connected = False
+            self._write_generation += 1
+        self._clear_note_state()
+        self._angle_client = None
+        self._angle_mask = None
         self.device_name = ""
         self.device_address = ""
         with self._music_sync_lock:
@@ -1097,16 +1225,190 @@ class BLEController:
         else:
             print("BLE client is already disconnected")
 
-    async def send_data(self, data: bytes):
+    def reserve_reset(self):
+        with self._write_state_lock:
+            self._write_generation += 1
+            self._reset_ticket = (
+                self, self._write_generation, self.client if self.is_connected else None,
+            )
+            return self._reset_ticket
+
+    def release_reset(self, ticket, *, invalidate=False):
+        with self._write_state_lock:
+            if self._reset_ticket is ticket:
+                if invalidate:
+                    self._write_generation += 1
+                self._reset_ticket = None
+
+    def _capture_write(self):
+        with self._write_state_lock:
+            ticket = reset_write_ticket.get()
+            if ticket is not None and ticket[0] is self:
+                return ticket
+            generation = self._write_generation if self._reset_ticket is None else None
+            return self, generation, self.client if self.is_connected else None
+
+    def _write_is_current(self, ticket, stop_signal):
+        with self._write_state_lock:
+            return (
+                ticket[0] is self
+                and ticket[1] == self._write_generation
+                and (self._reset_ticket is None or self._reset_ticket is ticket)
+                and (stop_signal is None or not stop_signal.is_set())
+            )
+
+    def send_data(self, data: bytes, *, motion_candidate=False, ticket=None):
+        # Capture the connection and reset generation before submitting to the BLE loop.
+        return self._send_data(
+            data, self._capture_write() if ticket is None else ticket,
+            task_stop_signal.get(), motion_candidate,
+        )
+
+    async def _send_data(self, data, ticket, stop_signal, motion_candidate=False):
+        if not self._write_is_current(ticket, stop_signal):
+            return False
+        async with self._write_lock:
+            if not self._write_is_current(ticket, stop_signal):
+                return False
+            return await self._write_data(data, ticket[2], motion_candidate)
+
+    def _connection_write_is_current(self, ticket, stop_signal):
+        return (
+            self._write_is_current(ticket, stop_signal)
+            and self.is_connected
+            and ticket[2] is not None
+            and ticket[2] is self.client
+        )
+
+    async def _play_notes(self, note_ids, ticket, stop_signal):
+        frame = ble_notes.play_frame(note_ids)
+        async with self._write_lock:
+            if not self._connection_write_is_current(ticket, stop_signal):
+                return False
+            if note_ids:
+                catalog = self.note_list
+                if catalog is None:
+                    raise ble_notes.NoteProtocolError(f"机位 {self.slot_id} 尚未取得音符清单")
+                missing = sorted(set(note_ids) - {item["n"] for item in catalog})
+                if missing:
+                    numbers = "、".join(str(number) for number in missing)
+                    raise ble_notes.NoteProtocolError(f"机位 {self.slot_id} 缺少音符 {numbers}")
+            return await self._write_data(frame, ticket[2], False)
+
+    async def _exchange_angle(self, target, data, ticket, stop_signal):
+        client = ticket[2]
+        self._angle_seq = self._angle_seq % 65535 + 1
+        seq = self._angle_seq
+        frame = ble_angle.packet(target, seq.to_bytes(2, "little") + data)
+        loop = asyncio.get_running_loop()
+        reply = loop.create_future()
+        self._angle_waiter = (target, seq, client, reply)
+        try:
+            async def write():
+                if not self._connection_write_is_current(ticket, stop_signal):
+                    return False
+                return await self._write_data(frame, client, target == ble_angle.WRITE, response=True)
+
+            if not await asyncio.wait_for(write(), timeout=self.ANGLE_TIMEOUT_SEC):
+                return None
+            written_at = time.monotonic()
+            deadline = loop.time() + self.ANGLE_TIMEOUT_SEC
+            while self._connection_write_is_current(ticket, stop_signal):
+                if reply.done():
+                    payload = reply.result()
+                    print(f"[角度协议 RX] 机位 {self.slot_id} 序号 {seq} {ble_angle.packet(target, payload).hex(' ').upper()}", flush=True)
+                    return payload, written_at
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise TimeoutError()
+                await asyncio.wait((reply,), timeout=min(remaining, 0.05))
+            return None
+        except TimeoutError as exc:
+            if target == ble_angle.CAPABILITIES:
+                message = "没有收到 0B FE v1 应答，需要支持角度协议的固件"
+            else:
+                message = "没有收到匹配的 0B FF 应答，停止本次动作"
+            raise ble_angle.AngleProtocolError(f"机位 {self.slot_id} 序号 {seq} {message}") from exc
+        except Exception as exc:
+            raise ble_angle.AngleProtocolError(f"机位 {self.slot_id} 序号 {seq} 蓝牙写入失败：{exc}") from exc
+        finally:
+            self._angle_waiter = None
+            reply.cancel()
+
+    async def _send_angles(self, addresses, item_count, data, ticket, stop_signal):
+        async with self._write_lock:
+            if not self._connection_write_is_current(ticket, stop_signal):
+                return False
+            client = ticket[2]
+            try:
+                mtu = client.mtu_size
+            except (AttributeError, RuntimeError):
+                mtu = None
+            if not isinstance(mtu, int) or mtu - 3 < ble_angle.frame_size(item_count):
+                required = ble_angle.frame_size(item_count)
+                raise ble_angle.AngleProtocolError(f"机位 {self.slot_id} 的蓝牙连接容量不足，角度帧需要一次写入 {required} 字节")
+            if self._angle_client is not client:
+                self._angle_client = client
+                self._angle_mask = None
+                self._angle_seq = 0
+            if self._angle_mask is None:
+                answer = await self._exchange_angle(ble_angle.CAPABILITIES, b"", ticket, stop_signal)
+                if answer is None:
+                    return False
+                payload, _ = answer
+                mask = int.from_bytes(payload[4:6], "little")
+                if payload[2:4] != bytes((0, ble_angle.VERSION)) or mask & ~ble_angle.SERVO_MASK:
+                    raise ble_angle.AngleProtocolError(f"机位 {self.slot_id} 需要支持角度协议 v1 的固件")
+                self._angle_mask = mask
+            missing = [address for address in addresses if not (self._angle_mask & (1 << (address - 1)))]
+            if missing:
+                raise ble_angle.AngleProtocolError(f"机位 {self.slot_id} 的舵机 {missing} 缺少角度写入能力")
+            if data is None:
+                return True
+            answer = await self._exchange_angle(ble_angle.WRITE, data, ticket, stop_signal)
+            if answer is None:
+                return False
+            payload, written_at = answer
+            seq = int.from_bytes(payload[:2], "little")
+            status, address = payload[2:]
+            if status != 0 or address != 0:
+                raise ble_angle.AngleProtocolError(
+                    f"机位 {self.slot_id} 角度写入失败，序号 {seq} 状态 {status:02X} 舵机 {address}"
+                )
+            return written_at
+
+    async def _write_data(self, data, client, motion_candidate, **write_options):
         """Send bytes to BLE characteristic."""
+        try:
+            ble_debug.record(self.slot_id, "sending", data, motion_candidate)
+        except Exception:
+            _ble_logger.exception("BLE debug recording failed")
         # print("manbo")
-        if not self.is_connected or not self.client:
+        if not self.is_connected or client is None or self.client is not client:
             _ble_logger.debug("Not connected!")
-            return
+            try:
+                ble_debug.record(self.slot_id, "disconnected", data, motion_candidate)
+            except Exception:
+                _ble_logger.exception("BLE debug recording failed")
+            return False
 
         _ble_logger.debug("Sending data: %s", data.hex())
-        await self.client.write_gatt_char(WRITE_UUID, data)
+        try:
+            await write_gatt_with_console(
+                client, WRITE_UUID, data, target=f"机位 {self.slot_id}", **write_options,
+            )
+        except Exception:
+            try:
+                ble_debug.record(self.slot_id, "failed", data, motion_candidate)
+            except Exception:
+                _ble_logger.exception("BLE debug recording failed")
+            raise
+        try:
+            ble_debug.record(self.slot_id, "sent", data, motion_candidate)
+        except Exception:
+            _ble_logger.exception("BLE debug recording failed")
         _ble_logger.debug("Data sent successfully!")
+        return True
 
     async def set_name(self, new_name: str):
         """淇敼钃濈墮璁惧鍚嶇О (Custom Protocol)"""
@@ -1224,6 +1526,8 @@ class BLEWorker:
         self.ble_handle = ble_handle  # BLE澶勭悊绫诲疄渚?
         self.loop = loop  # 浜嬩欢寰幆 鐢ㄤ簬杩炴帴鍜屾壂鎻忥紙涓昏鏄敤浜庤摑鐗欒祫婧愮殑寮傛璁块棶锛?
         self.callbacks = {}  # 璁惧绫诲瀷鍒板洖璋冨嚱鏁扮殑鏄犲皠
+        self.pose_read_lock = threading.Lock()
+        self.ble_handle._bulk_read_callback = self._parse_bulk_data
         self.buffer = bytearray()  # 鐢ㄤ簬瀛樺偍鎺ユ敹鐨勬暟鎹紦鍐插尯
         self._write_response_event = threading.Event()
         self._write_response_lock = threading.Lock()
@@ -1258,8 +1562,54 @@ class BLEWorker:
         if self.is_connected():
             await self.ble_handle.disconnectBLE()
 
-    def send_data(self, data):
-        return asyncio.run_coroutine_threadsafe(self.ble_handle.send_data(data), self.loop)
+    def capture_write(self):
+        return self.ble_handle._capture_write()
+
+    def program_write_ticket(self):
+        tickets = program_write_tickets.get()
+        if tickets is not None and self in tickets:
+            return tickets[self]
+        return self.capture_write()
+
+    def write_is_current(self, ticket):
+        return self.ble_handle._connection_write_is_current(ticket, task_stop_signal.get())
+
+    def prepare_angles(self, addresses, item_count, ticket):
+        return asyncio.run_coroutine_threadsafe(
+            self.ble_handle._send_angles(addresses, item_count, None, ticket, task_stop_signal.get()),
+            self.loop,
+        )
+
+    def write_angles(self, commands, *, ticket=None):
+        addresses, payload = ble_angle.encode_items(commands)
+        if ticket is None:
+            ticket = self.program_write_ticket()
+        return asyncio.run_coroutine_threadsafe(
+            self.ble_handle._send_angles(addresses, len(addresses), payload, ticket, task_stop_signal.get()),
+            self.loop,
+        )
+
+    def write_notes(self, note_ids):
+        stop_signal = task_stop_signal.get()
+        if stop_signal is not None and stop_signal.is_set():
+            raise SystemExit("Task stopped")
+        return asyncio.run_coroutine_threadsafe(
+            self.ble_handle._play_notes(tuple(note_ids), self.program_write_ticket(), stop_signal),
+            self.loop,
+        )
+
+    def send_data(self, data, *, motion_candidate=False, ticket=None):
+        stop_signal = task_stop_signal.get()
+        if stop_signal is not None and stop_signal.is_set():
+            raise SystemExit("Task stopped")
+        options = {"motion_candidate": True} if motion_candidate else {}
+        tickets = program_write_tickets.get()
+        if ticket is None and tickets is not None:
+            ticket = tickets.get(self)
+        if ticket is not None:
+            options["ticket"] = ticket
+        coroutine = self.ble_handle.send_data(data, **options)
+        return asyncio.run_coroutine_threadsafe(coroutine, self.loop)
 
     def register_callback(self, device_type, callback):
         self.callbacks[device_type] = callback
@@ -1402,7 +1752,7 @@ class BLEWorker:
                 file=sys.stderr,
                 flush=True,
             )
-        return self.send_data(frame)
+        return self.send_data(frame, motion_candidate=1 <= int(device_addr) <= 10)
 
     def write_tts(self, data):
         """
@@ -1424,8 +1774,13 @@ class BLEWorker:
 
         pace_sec = float(getattr(self, "TTS_GATT_CHUNK_PACE_SEC", 0.01) or 0.0)
 
+        stop_signal = task_stop_signal.get()
+        if stop_signal is not None and stop_signal.is_set():
+            raise SystemExit("Task stopped")
+        ticket = self.ble_handle._capture_write()
+
         async def _send_tts_chunks():
-            client = getattr(self.ble_handle, "client", None)
+            client = ticket[2]
             mtu = getattr(client, "mtu_size", None) if client else None
             if not isinstance(mtu, int) or mtu < 23:
                 mtu = 23
@@ -1446,7 +1801,8 @@ class BLEWorker:
                     await asyncio.sleep(pace_sec)
                 first = False
                 chunk = bytes(frame[i : i + att_max])
-                await self.ble_handle.send_data(chunk)
+                if not await self.ble_handle._send_data(chunk, ticket, stop_signal):
+                    return False
             return True
 
         try:
@@ -1502,7 +1858,7 @@ class BLEWorker:
         self.ble_handle.speech_rate = rate
         return self.send_data(frame)
 
-    def read_multiple(self, device_addrs):
+    def read_multiple(self, device_addrs, *, ticket=None):
         """
         鎵归噺璇诲彇璁惧鐘舵€?        device_addrs: [device_addr1, device_addr2, ...]
         """
@@ -1519,9 +1875,9 @@ class BLEWorker:
             frame.append(device_addr)
 
         frame.extend(self.FOOTER)
-        self.send_data(frame)
+        return self.send_data(frame, ticket=ticket) if ticket is not None else self.send_data(frame)
 
-    def write_multiple(self, commands):
+    def write_multiple(self, commands, *, ticket=None):
         """
         鎵归噺鎺у埗璁惧
         commands: [(device_addr, data), ...] 
@@ -1580,7 +1936,9 @@ class BLEWorker:
 
         frame.extend(self.FOOTER)
         # print("BLE.py 314鍙戦€佹暟鎹?", frame.hex())
-        self.send_data(frame)
+        if ticket is not None:
+            return self.send_data(frame, motion_candidate=True, ticket=ticket)
+        return self.send_data(frame, motion_candidate=True)
 
     def write_voice(self, commands):
         frame = bytearray()
@@ -1633,8 +1991,7 @@ class BLEWorker:
             frame.append(0x01)
             frame.append(0x01)
             frame.extend(self.FOOTER)
-            self.send_data(frame)
-            return
+            return self.send_data(frame)
         else:
             payload = self._normalize_mp3_filename(music).encode("utf-8")
 
@@ -1727,7 +2084,7 @@ class BLEWorker:
 
         return {"success": True, "file_name": file_name, "ack": ack}
 
-    def write_emoji(self, commands):
+    def write_emoji(self, commands, *, ticket=None):
         """
         鍙戦€佽〃鎯?(甯歌琛ㄦ儏浣跨敤鏂板崗璁?
         鍗忚: [AA 55] [09] [FF] [01] [Data] [0D 0A]
@@ -1740,7 +2097,10 @@ class BLEWorker:
         frame.append(commands)    # 琛ㄦ儏 ID
         frame.extend(self.FOOTER)
         print(f"[TX] Sending Emoji ID: {commands}, Frame: {frame.hex()}")
-        self.send_data(frame)
+        if ticket is not None:
+            self.send_data(frame, ticket=ticket)
+        else:
+            self.send_data(frame)
 
     def write_special_emoji(self, emoji_id):
         """
@@ -1903,10 +2263,14 @@ class BLEWorker:
     def _parse_bulk_data(self, bulk_type, data):
         index = 0
         while index < len(data):
+            if index + 2 > len(data):
+                return
             dev_addr = data[index]
             index += 1
             dev_data_len = data[index]
             index += 1
+            if index + dev_data_len > len(data):
+                return
             dev_data = data[index : index + dev_data_len]
             index += dev_data_len
 

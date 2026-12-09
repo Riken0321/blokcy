@@ -250,9 +250,9 @@ class ShortcutActionRepository:
     def _resolve_store_path(self, base_dir: str) -> str:
         candidates = []
         if getattr(sys, "frozen", False):
-            exe_dir = os.path.dirname(getattr(sys, "executable", "") or "")
-            if exe_dir:
-                candidates.append(os.path.join(exe_dir, "magos_runtime"))
+            from HttpServer.mylib import data_paths
+
+            candidates.append(data_paths.shortcut_runtime_dir())
 
         candidates.append(os.path.join(base_dir, "runtime"))
         candidates.append(os.path.join(os.path.expanduser("~"), "magos_runtime"))
