@@ -69,6 +69,13 @@ class TunnelGuardTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn(b"PoseLandmarker", response.data)
 
+    def test_habcam_face_model_does_not_expose_other_tflite_files(self):
+        headers = {"Host": TUNNEL_HOST}
+        with self.client.get("/static/rehab/blaze_face_short_range.tflite", headers=headers) as response:
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.data[4:8], b"TFL3")
+        self.assert_tunnel_forbidden(self.client.get("/static/rehab/other.tflite", headers=headers))
+
     def test_tunnel_root_redirects_to_habcam(self):
         response = self.client.get("/", headers={"Host": TUNNEL_HOST})
         self.assertEqual(response.status_code, 302)

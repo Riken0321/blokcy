@@ -2,14 +2,33 @@
 
 import json
 import os
-import shutil
 import sys
 
 from flask import jsonify, request
 
 from HttpServer.handlers.action_workbench import ActionWorkbenchHandlers
+from HttpServer.mylib import action_groups
 from HttpServer.mylib.file_replace import write_json_atomic
 from HttpServer.services import action_catalog
+
+
+def _uploaded_action_items(files, errors):
+    """Yield the same item shape as the JSON API, in the original upload order."""
+    for storage in files:
+        if not storage or not storage.filename:
+            continue
+        stem = os.path.splitext(os.path.basename(storage.filename))[0]
+        if not action_catalog.sanitize_name(stem):
+            errors.append({"file": storage.filename, "message": "Invalid name"})
+            continue
+        try:
+            content = json.loads(storage.read().decode("utf-8-sig"))
+        except Exception as exc:
+            errors.append({"file": storage.filename, "message": str(exc)})
+            continue
+
+        name = content.get("name") if isinstance(content, dict) else None
+        yield {"id": stem, "name": name, "content": content}
 
 
 class ActionGroupHandlers(ActionWorkbenchHandlers):
@@ -45,43 +64,10 @@ class ActionGroupHandlers(ActionWorkbenchHandlers):
             os.path.join(self.current_dir, "static", "data.json"),
         )
 
-    def _ensure_persistent_actions_dir_seeded(self):
-        """Frozen 模式下首启把出厂 _MEI/HttpServer/actions_group/*.json 缺名补入数据根 actions_group/，
-        同名一律不覆盖，保护用户已有/已改文件。源码模式直接跳过。"""
-        if not getattr(sys, "frozen", False):
-            return
-        target_dir = self._persistent_actions_group_dir()
-        source_dir = self.actions_group_path
-        try:
-            os.makedirs(target_dir, exist_ok=True)
-            if not os.path.isdir(source_dir):
-                return
-            copied = 0
-            for entry in os.listdir(source_dir):
-                if not entry.endswith(".json"):
-                    continue
-                src = os.path.join(source_dir, entry)
-                dst = os.path.join(target_dir, entry)
-                if os.path.exists(dst):
-                    continue
-                try:
-                    shutil.copy2(src, dst)
-                    copied += 1
-                except Exception as copy_exc:
-                    print(
-                        f"[ActionGroup] seed copy failed for {entry}: {copy_exc}"
-                    )
-            if copied:
-                print(
-                    f"[ActionGroup] seeded {copied} factory action groups -> {target_dir}"
-                )
-        except Exception as exc:
-            print(f"[ActionGroup] persistent seed failed: {exc}")
-
-    def LoadActionGroup(self):
+    def LoadActionGroup(self, reset_ids=()):
         """Update the shared manifest with the action files available on disk."""
         try:
-            payload = self._action_catalog.rebuild_manifest(self._load_music_manifest)
+            payload = self._action_catalog.rebuild_manifest(self._load_music_manifest, reset_ids)
             if payload is not None:
                 self._save_music_manifest(payload)
         except Exception as exc:
@@ -94,27 +80,20 @@ class ActionGroupHandlers(ActionWorkbenchHandlers):
 
         payload = self._load_music_manifest()
         changed = False
+        for key in ("action_map", "action_selectable"):
+            mapping = payload.get(key)
+            if isinstance(mapping, dict) and normalized_id in mapping:
+                del mapping[normalized_id]
+                changed = True
 
-        action_map = payload.get("action_map")
-        if isinstance(action_map, dict) and normalized_id in action_map:
-            action_map.pop(normalized_id, None)
-            changed = True
-
-        actions_list = payload.get("actions")
-        if isinstance(actions_list, list):
-            filtered = []
-            for item in actions_list:
-                if isinstance(item, list) and len(item) >= 2:
-                    if str(item[1]) == normalized_id:
-                        changed = True
-                        continue
-                filtered.append(item)
-            payload["actions"] = filtered
-
-        action_selectable = payload.get("action_selectable")
-        if isinstance(action_selectable, dict) and normalized_id in action_selectable:
-            action_selectable.pop(normalized_id, None)
-            changed = True
+        actions = payload.get("actions")
+        if isinstance(actions, list):
+            kept = [
+                item for item in actions
+                if not (isinstance(item, list) and len(item) >= 2 and str(item[1]) == normalized_id)
+            ]
+            payload["actions"] = kept
+            changed = changed or len(kept) != len(actions)
 
         if changed:
             self._save_music_manifest(payload)
@@ -129,26 +108,19 @@ class ActionGroupHandlers(ActionWorkbenchHandlers):
         if not normalized_id:
             raise ValueError("Invalid action group id")
 
-        content, _ = self._normalize_action_group(content, f"{normalized_id}.json", preserve_raw=True)
+        content = action_groups.validate_group(content, f"{normalized_id}.json")
 
-        registry = self._action_catalog.load_registry()
-        registry_ids = {
-            str(item.get("id") or "").strip()
-            for item in registry.get("items", [])
-            if isinstance(item, dict)
-        }
-
+        catalog = self._action_catalog
+        registered = catalog.registry_by_id()
         actions_dir = self._persistent_actions_group_dir()
         os.makedirs(actions_dir, exist_ok=True)
         file_path = os.path.join(actions_dir, f"{normalized_id}.json")
-        if os.path.exists(file_path) and normalized_id not in registry_ids and not allow_overwrite:
+        if os.path.exists(file_path) and normalized_id not in registered and not allow_overwrite:
             raise FileExistsError(f"Action group already exists: {normalized_id}")
 
         action_name = str(display_name or normalized_id).strip() or normalized_id
         self._write_action_group_json_file(file_path, content)
-        self._action_catalog.upsert(
-            normalized_id, action_name, selectable=selectable
-        )
+        catalog.upsert(normalized_id, action_name, selectable=selectable)
         return {
             "id": normalized_id,
             "name": action_name,
@@ -157,49 +129,39 @@ class ActionGroupHandlers(ActionWorkbenchHandlers):
 
     def create_action_group(self):
         try:
-            data = request.get_json(silent=True) or {}
-            slot, mag = self._resolve_action_group_slot_magos(data.get("slot"), "A")
+            data = request.get_json(silent=True)
+            if not isinstance(data, dict):
+                raise ValueError("仅支持 MagosAction V2")
+            slot, _ = self._resolve_action_group_slot_magos(data.get("slot"), "A")
+            payload = action_groups.validate_group({
+                k: v for k, v in data.items() if k not in {"slot", "overwrite", "selectable"}
+            })
             display_name = str(data.get("name") or "").strip()
             file_stem = action_catalog.sanitize_name(display_name)
             if not file_stem:
                 return jsonify({"status": "failed", "message": "Action group name is required"}), 400
 
-            if "frames" not in data and "servos" not in data:
-                data["servos"] = self._build_action_group_pose(mag=mag, prefer_robot_data=False)
-            payload, tails = self._prepare_workbench_action(data, f"{file_stem}.json", mag)
-            if any(tails):
-                raise ValueError("工作台角度文件仅保存 1～6 号舵机")
             payload["name"] = display_name
-            start_delay = payload["start_delay"]
+            start_delay = payload["start_delay_s"]
 
             actions_dir = self._persistent_actions_group_dir()
             os.makedirs(actions_dir, exist_ok=True)
             file_path = os.path.join(actions_dir, f"{file_stem}.json")
             action_name = display_name or file_stem
             overwrite = data.get("overwrite") is True
-            registry = self._action_catalog.load_registry()
-            registry_items = registry.get("items") if isinstance(registry, dict) else []
-            if not isinstance(registry_items, list):
-                registry_items = []
-            registry_ids = {
-                str(item.get("id") or "").strip()
-                for item in registry_items
-                if isinstance(item, dict)
-            }
-            registry_names = {
-                str(item.get("name") or "").strip()
-                for item in registry_items
-                if isinstance(item, dict)
-            }
-            file_exists = os.path.isfile(file_path)
-            if file_exists and file_stem not in registry_ids:
+            catalog = self._action_catalog
+            registered = catalog.registry_by_id()
+            is_user_action = file_stem in registered
+            if os.path.isfile(file_path) and not is_user_action:
                 return jsonify({
                     "status": "failed",
                     "code": "factory",
                     "message": "已经存在该动作，请重新命名",
                 }), 409
-            name_collision = display_name in registry_names and file_stem not in registry_ids
-            if name_collision or (file_stem in registry_ids and not overwrite):
+            name_collision = not is_user_action and any(
+                item["name"] == display_name for item in registered.values()
+            )
+            if name_collision or (is_user_action and not overwrite):
                 return jsonify({
                     "status": "failed",
                     "code": "exists",
@@ -208,9 +170,7 @@ class ActionGroupHandlers(ActionWorkbenchHandlers):
 
             write_json_atomic(file_path, payload)
             selectable = action_catalog.coerce_selectable(data.get("selectable"), True)
-            self._action_catalog.upsert(
-                file_stem, action_name, selectable=selectable
-            )
+            catalog.upsert(file_stem, action_name, selectable=selectable)
 
             manifest = self._load_music_manifest()
             if not isinstance(manifest, dict):
@@ -229,7 +189,7 @@ class ActionGroupHandlers(ActionWorkbenchHandlers):
                     "name": action_name,
                     "filename": file_stem,
                     "selectable": selectable,
-                    "start_delay": start_delay,
+                    "start_delay_s": start_delay,
                 }
             )
         except (ValueError, OverflowError) as e:
@@ -246,20 +206,7 @@ class ActionGroupHandlers(ActionWorkbenchHandlers):
                 return jsonify({"status": "failed", "message": "Invalid ids"}), 400
 
             actions_dir = self._persistent_actions_group_dir()
-            registry = self._action_catalog.load_registry()
-            name_by_id = {}
-            selectable_by_id = {}
-            for item in registry.get("items", []):
-                if not isinstance(item, dict):
-                    continue
-                aid = str(item.get("id") or "").strip()
-                if not aid:
-                    continue
-                name_by_id[aid] = str(item.get("name") or aid).strip() or aid
-                selectable_by_id[aid] = action_catalog.coerce_selectable(
-                    item.get("selectable")
-                )
-
+            registered = self._action_catalog.registry_by_id()
             bundle = []
             for raw in raw_ids:
                 action_id = action_catalog.sanitize_name(raw)
@@ -269,22 +216,17 @@ class ActionGroupHandlers(ActionWorkbenchHandlers):
                 if not os.path.isfile(file_path):
                     continue
                 try:
-                    with open(file_path, "r", encoding="utf-8") as f:
-                        content = json.load(f)
-                except Exception:
-                    continue
-                try:
-                    content, _ = self._normalize_action_group(content, f"{action_id}.json", preserve_raw=True)
-                except ValueError:
-                    continue
-                bundle.append(
-                    {
-                        "id": action_id,
-                        "name": name_by_id.get(action_id, action_id),
-                        "selectable": selectable_by_id.get(action_id, True),
-                        "content": content,
-                    }
-                )
+                    with open(file_path, "r", encoding="utf-8-sig") as f:
+                        content = action_groups.validate_group(json.load(f), f"{action_id}.json")
+                except (OSError, ValueError) as error:
+                    return jsonify(status="failed", message=str(error), items=[]), 422
+                entry = registered.get(action_id, {})
+                bundle.append({
+                    "id": action_id,
+                    "name": entry.get("name", action_id),
+                    "selectable": entry.get("selectable", True),
+                    "content": content,
+                })
 
             return jsonify({"status": "success", "items": bundle})
         except Exception as e:
@@ -293,114 +235,55 @@ class ActionGroupHandlers(ActionWorkbenchHandlers):
 
     def action_group_import(self):
         try:
-            default_selectable = True
             imported = []
             errors = []
-
-            if request.content_type and "multipart/form-data" in request.content_type:
-                default_selectable = action_catalog.coerce_selectable(
-                    request.form.get("selectable"), True
-                )
-                files = request.files.getlist("files") or []
-                for storage in files:
-                    if not storage or not storage.filename:
-                        continue
-                    stem = os.path.splitext(os.path.basename(storage.filename))[0]
-                    action_id = action_catalog.sanitize_name(stem)
-                    if not action_id:
-                        errors.append({"file": storage.filename, "message": "Invalid name"})
-                        continue
-                    try:
-                        raw = storage.read()
-                        content = json.loads(raw.decode("utf-8-sig"))
-                    except Exception as parse_exc:
-                        errors.append(
-                            {"file": storage.filename, "message": str(parse_exc)}
-                        )
-                        continue
-                    try:
-                        display_name = action_id
-                        if isinstance(content, dict):
-                            display_name = str(content.get("name") or action_id).strip() or action_id
-                        elif (
-                            isinstance(content, list)
-                            and content
-                            and isinstance(content[0], dict)
-                        ):
-                            display_name = str(
-                                content[0].get("action_name") or action_id
-                            ).strip() or action_id
-                        row = self._import_action_group_item(
-                            action_id,
-                            display_name,
-                            content,
-                            selectable=default_selectable,
-                            allow_overwrite=True,
-                        )
-                        imported.append(row)
-                    except FileExistsError as exists_exc:
-                        errors.append({"id": action_id, "message": str(exists_exc)})
-                    except Exception as item_exc:
-                        errors.append({"id": action_id, "message": str(item_exc)})
+            if "multipart/form-data" in (request.content_type or ""):
+                data = request.form
+                items = _uploaded_action_items(request.files.getlist("files"), errors)
             else:
-                data = request.get_json(silent=True) or {}
-                default_selectable = action_catalog.coerce_selectable(
-                    data.get("selectable"), True
-                )
+                data = request.get_json(silent=True)
+                if not isinstance(data, dict):
+                    return jsonify(status="failed", message="仅支持 MagosAction V2"), 400
                 items = data.get("items") or []
                 if not isinstance(items, list):
-                    return jsonify({"status": "failed", "message": "Invalid items"}), 400
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    action_id = action_catalog.sanitize_name(
-                        item.get("id") or item.get("name")
+                    return jsonify(status="failed", message="Invalid items"), 400
+
+            default_selectable = action_catalog.coerce_selectable(data.get("selectable"))
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                action_id = action_catalog.sanitize_name(item.get("id") or item.get("name"))
+                if not action_id:
+                    errors.append({"message": "Invalid action id"})
+                    continue
+                try:
+                    row = self._import_action_group_item(
+                        action_id,
+                        str(item.get("name") or action_id).strip() or action_id,
+                        item.get("content"),
+                        selectable=action_catalog.coerce_selectable(
+                            item.get("selectable"), default_selectable
+                        ),
+                        allow_overwrite=bool(item.get("overwrite", True)),
                     )
-                    if not action_id:
-                        errors.append({"message": "Invalid action id"})
-                        continue
-                    content = item.get("content")
-                    selectable = action_catalog.coerce_selectable(
-                        item.get("selectable"), default_selectable
-                    )
-                    display_name = str(item.get("name") or action_id).strip() or action_id
-                    try:
-                        row = self._import_action_group_item(
-                            action_id,
-                            display_name,
-                            content,
-                            selectable=selectable,
-                            allow_overwrite=bool(item.get("overwrite", True)),
-                        )
-                        imported.append(row)
-                    except FileExistsError as exists_exc:
-                        errors.append({"id": action_id, "message": str(exists_exc)})
-                    except Exception as item_exc:
-                        errors.append({"id": action_id, "message": str(item_exc)})
+                    imported.append(row)
+                except Exception as exc:
+                    errors.append({"id": action_id, "message": str(exc)})
 
             if imported:
                 self.LoadActionGroup()
-
-            status = "success" if imported else "failed"
-            code = 200 if imported else 400
-            return (
-                jsonify(
-                    {
-                        "status": status,
-                        "imported": imported,
-                        "errors": errors,
-                        "message": (
-                            f"Imported {len(imported)} action group(s)"
-                            if imported
-                            else "No action groups imported"
-                        ),
-                    }
+            return jsonify(
+                status="success" if imported else "failed",
+                imported=imported,
+                errors=errors,
+                message=(
+                    f"Imported {len(imported)} action group(s)"
+                    if imported else "No action groups imported"
                 ),
-                code,
-            )
-        except Exception as e:
-            print(f"Action group import failed: {e}")
-            return jsonify({"status": "failed", "message": str(e)}), 500
+            ), 200 if imported else 400
+        except Exception as exc:
+            print(f"Action group import failed: {exc}")
+            return jsonify(status="failed", message=str(exc)), 500
 
     def action_group_detail(self, action_id):
         try:
@@ -414,25 +297,13 @@ class ActionGroupHandlers(ActionWorkbenchHandlers):
                 return jsonify({"status": "failed", "message": "Action group not found"}), 404
             with open(file_path, "r", encoding="utf-8-sig") as f:
                 payload = json.load(f)
-            _, mag = self._resolve_action_group_slot_magos(request.args.get("slot"), "A")
             try:
-                group, _ = self._normalize_action_group(payload, f"{normalized_id}.json", mag, preserve_raw=True)
-                if isinstance(group, list):
-                    group = {"frames": group}
+                group = action_groups.validate_group(payload, f"{normalized_id}.json")
             except ValueError as error:
                 return jsonify({"status": "failed", "message": str(error)}), 422
 
-            registry = self._action_catalog.load_registry()
-            registry_items = registry.get("items") if isinstance(registry, dict) else []
-            registry_item = next(
-                (
-                    item for item in registry_items
-                    if isinstance(item, dict)
-                    and str(item.get("id") or "").strip() == normalized_id
-                ),
-                None,
-            )
-            first_name = group.get("name") or group["frames"][0].get("action_name") or normalized_id
+            registry_item = self._action_catalog.registry_by_id().get(normalized_id)
+            first_name = group["name"]
             display_name = str((registry_item or {}).get("name") or first_name).strip()
             return jsonify({
                 **group, "status": "success", "id": normalized_id, "name": display_name,
@@ -447,59 +318,7 @@ class ActionGroupHandlers(ActionWorkbenchHandlers):
 
     def action_group_user_list(self):
         try:
-            registry = self._action_catalog.load_registry()
-            registry_items = registry.get("items") if isinstance(registry, dict) else []
-            if not isinstance(registry_items, list):
-                registry_items = []
-            registry_by_id = {
-                str(item.get("id") or "").strip(): item
-                for item in registry_items
-                if isinstance(item, dict) and str(item.get("id") or "").strip()
-            }
-            actions_dir = self._persistent_actions_group_dir()
-            files = [
-                filename for filename in os.listdir(actions_dir)
-                if filename.endswith(".json")
-            ] if os.path.isdir(actions_dir) else []
-            files.sort(
-                key=lambda filename: os.path.getmtime(os.path.join(actions_dir, filename)),
-                reverse=True,
-            )
-
-            normalized = []
-            for filename in files:
-                action_id = action_catalog.sanitize_name(filename[:-5])
-                if not action_id:
-                    continue
-                registered = registry_by_id.get(action_id)
-                display_name = str((registered or {}).get("name") or action_id).strip() or action_id
-                if not registered:
-                    try:
-                        with open(os.path.join(actions_dir, filename), "r", encoding="utf-8") as f:
-                            content = json.load(f)
-                        if isinstance(content, list) and content and isinstance(content[0], dict):
-                            display_name = str(content[0].get("action_name") or action_id).strip() or action_id
-                    except Exception:
-                        pass
-                try:
-                    modified_at = int(os.path.getmtime(os.path.join(actions_dir, filename)) * 1000)
-                except OSError:
-                    modified_at = 0
-                normalized.append(
-                    {
-                        "id": action_id,
-                        "name": display_name,
-                        "created_at": modified_at,
-                        "mtime": modified_at,
-                        "factory": registered is None,
-                        "deletable": registered is not None,
-                        "selectable": action_catalog.coerce_selectable(
-                            (registered or {}).get("selectable"), True
-                        ),
-                    }
-                )
-
-            return jsonify({"status": "success", "items": normalized})
+            return jsonify(status="success", items=self._action_catalog.list_actions())
         except Exception as e:
             print(f"Action group user list failed: {e}")
             return jsonify({"status": "failed", "message": str(e), "items": []}), 500
@@ -523,34 +342,21 @@ class ActionGroupHandlers(ActionWorkbenchHandlers):
             if not normalized_id or normalized_id != raw_id:
                 return jsonify({"status": "failed", "message": "Invalid action id"}), 400
 
-            registry = self._action_catalog.load_registry()
-            registry_ids = {
-                str(item.get("id") or "").strip()
-                for item in registry.get("items", [])
-                if isinstance(item, dict)
-            }
-
+            catalog = self._action_catalog
+            registered = catalog.registry_by_id()
             action_file_path = os.path.join(
                 self._persistent_actions_group_dir(), f"{normalized_id}.json"
             )
-            if normalized_id not in registry_ids:
+            if normalized_id not in registered:
                 if os.path.exists(action_file_path):
-                    return (
-                        jsonify(
-                            {
-                                "status": "failed",
-                                "message": "Action group is read-only",
-                            }
-                        ),
-                        403,
-                    )
+                    return jsonify(status="failed", message="Action group is read-only"), 403
                 return jsonify({"status": "failed", "message": "Action group not found"}), 404
 
             if os.path.exists(action_file_path):
                 os.remove(action_file_path)
 
             self._remove_action_group_manifest_entry(normalized_id)
-            self._action_catalog.remove(normalized_id)
+            catalog.remove(normalized_id)
             self.LoadActionGroup()
 
             return jsonify(
@@ -585,15 +391,10 @@ class ActionGroupHandlers(ActionWorkbenchHandlers):
                     normalized_labels[lang] = text
 
             if not normalized_labels:
-                return (
-                    jsonify(
-                        {
-                            "status": "failed",
-                            "message": "labels must include at least one non-empty value for hans/hant/en",
-                        }
-                    ),
-                    400,
-                )
+                return jsonify(
+                    status="failed",
+                    message="labels must include at least one non-empty value for hans/hant/en",
+                ), 400
 
             payload = self._load_music_manifest()
             if not isinstance(payload, dict):
@@ -626,16 +427,3 @@ class ActionGroupHandlers(ActionWorkbenchHandlers):
 
     def save_data(self, file_path):
         print("保存动作组数据")
-
-    # Inactive legacy action-file reader.
-    # def load_data(self,file_path):
-    #     try:
-    #         data = []
-    #         with open(file_path, 'r') as f:
-    #             actions_data = json.load(f)
-    #         for i, action_data in enumerate(actions_data):
-    #             temps = {'joint_angles':action_data['joint_angles']}
-    #             data.append(temps)
-    #         return data
-    #     except Exception as e:
-    #         return None

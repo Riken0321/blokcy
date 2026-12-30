@@ -7,10 +7,15 @@ if getattr(sys, "frozen", False):
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
-PORT = int(os.environ.get("MAGOS_PORT", "5500"))
+PORT = int(os.environ.get("MAGOS_PORT", "5000"))
 
 
 def _run_browser_mode():
+    if getattr(sys, "frozen", False):
+        from pathlib import Path
+        from offline_assets import restore_offline_assets
+        restore_offline_assets(Path(sys._MEIPASS))
+
     from HttpServer.myFlask import FlaskApp
     # MAGOS_HOST 优先；默认可被局域网访问（0.0.0.0）。仅本机时可设 MAGOS_HOST=127.0.0.1
     host = os.environ.get("MAGOS_HOST", "0.0.0.0")

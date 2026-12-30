@@ -41,7 +41,7 @@ MagosServer 是一个基于 Flask 的 Web 服务器应用，主要用于控制 M
    pip install -r requirements.txt
    ```
 
-3. 发布前端到本目录 `web/`（交付验收以本仓自带前端为准）
+3. 仓库已包含可运行的 `web/`。仅在完整开发目录中更新前端时执行以下命令。
    ```bash
    python publish_web.py
    ```
@@ -53,9 +53,9 @@ MagosServer 是一个基于 Flask 的 Web 服务器应用，主要用于控制 M
    ```
 
 5. 访问应用
-   - 浏览器会自动打开 `http://localhost:5500`
-   - 动作工作台：`http://localhost:5500/action`
-   - 如果没有自动打开，请手动输入地址
+   - 浏览器会自动打开 `http://localhost:5000`
+   - 动作工作台：`http://localhost:5000/action`
+   - 端口被占用时自动选择空闲端口，以浏览器实际打开的地址为准。可通过 `MAGOS_PORT` 指定端口。
 
 ## 使用说明
 

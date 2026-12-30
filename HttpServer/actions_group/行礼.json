@@ -1,15 +1,97 @@
 {
+  "_comment": "MagosAction V2 | UTF-8 | 0~5:右手、右臂、右肩、左手、左臂、左肩 | joint_angles:六个整数角度 -90~90°,0°为中位 | speed:10~1000 | emoji:0~7,null不改变 | 秒:先等start_delay_s,逐帧先表情再六轴,每帧等待0.3+gap_after_s,末帧含收尾",
+  "version": 2,
   "name": "行礼",
-  "joint_angles_unit": "degree",
-  "servo_ids": [0, 1, 2, 3, 4, 5],
-  "start_delay": 1,
-  "default_emoji": 0,
+  "joint_angles_unit": "signed_degree",
+  "servo_ids": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "music": "",
+  "start_delay_s": 1,
+  "frame_buffer_s": 0.3,
   "frames": [
-    {"duration": 1.5, "speed": 300, "joint_angles": [90, 90, 90, 90, 90, 90]},
-    {"duration": 1.5, "speed": 300, "joint_angles": [0, 14, 2, 37, 0, 164], "emoji": 2},
-    {"duration": 1.5, "speed": 300, "joint_angles": [90, 90, 90, 90, 90, 90]},
-    {"duration": 1.5, "speed": 300, "joint_angles": [17, 0, 164, 7, 0, 0]},
-    {"duration": 1.5, "speed": 300, "joint_angles": [90, 90, 90, 90, 90, 90]},
-    {"duration": 1, "speed": 300, "joint_angles": [44, 5, 38, 33, 10, 43]}
+    {
+      "joint_angles": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "speed": 300,
+      "emoji": 0,
+      "gap_after_s": 1.5
+    },
+    {
+      "joint_angles": [
+        -90,
+        -76,
+        -88,
+        -53,
+        -90,
+        74
+      ],
+      "speed": 300,
+      "emoji": 2,
+      "gap_after_s": 1.5
+    },
+    {
+      "joint_angles": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "speed": 300,
+      "emoji": 0,
+      "gap_after_s": 1.5
+    },
+    {
+      "joint_angles": [
+        -73,
+        -90,
+        74,
+        -83,
+        -90,
+        -90
+      ],
+      "speed": 300,
+      "emoji": 0,
+      "gap_after_s": 1.5
+    },
+    {
+      "joint_angles": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "speed": 300,
+      "emoji": 0,
+      "gap_after_s": 1.5
+    },
+    {
+      "joint_angles": [
+        -46,
+        -85,
+        -52,
+        -57,
+        -80,
+        -47
+      ],
+      "speed": 300,
+      "emoji": 0,
+      "gap_after_s": 1
+    }
   ]
 }

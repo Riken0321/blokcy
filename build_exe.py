@@ -6,12 +6,25 @@ import re
 import importlib
 import importlib.metadata
 import importlib.util
-from datetime import datetime
+import json
+import hashlib
+import shutil
+from contextlib import contextmanager
+from pathlib import Path
+from datetime import datetime, timezone, timedelta
+
+
+@contextmanager
+def build_stage(path):
+    path.mkdir()
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path)
 
 # Define paths
 base_path = os.path.abspath(os.path.dirname(__file__))
 repo_root = os.path.abspath(os.path.join(base_path, '..', '..'))
-frontend_build_script = os.path.join(repo_root, 'build_frontend.py')
 vendor_path = os.path.join(base_path, '_vendor')
 # 统一输出到仓库根下 dist/（不再使用 MagoSever_V3/build、MagoSever_V3/dist）
 dist_dir = os.path.join(repo_root, 'dist')
@@ -24,6 +37,8 @@ def dated_exe_basename(when=None):
     return f"MagosServer{dt.month}.{dt.day}"
 
 EXPECTED_PACKAGE_VERSIONS = {
+    "cryptography": "51.0.1",
+    "psutil": "7.2.2",
     "bleak": "2.1.1",
     "pynput": "1.7.7",
     "opencc-python-reimplemented": "0.1.7",
@@ -49,6 +64,8 @@ REQUIRED_IMPORT_MODULES = [
 ]
 
 CRITICAL_FROZEN_MODULES = {
+    "cryptography",
+    "psutil",
     "bleak",
     "bleak.backends.winrt.scanner",
     "opencc",
@@ -133,8 +150,8 @@ def run_dependency_checks() -> None:
         ensure_package_version(package_name, expected_version)
 
 
-def validate_pyinstaller_warning_file(exe_name: str) -> None:
-    warn_file_path = os.path.join(work_dir, exe_name, f"warn-{exe_name}.txt")
+def validate_pyinstaller_warning_file(exe_name: str, build_work_dir: str = work_dir) -> None:
+    warn_file_path = os.path.join(build_work_dir, exe_name, f"warn-{exe_name}.txt")
     if not os.path.exists(warn_file_path):
         raise RuntimeError(f"PyInstaller warning file not found: {warn_file_path}")
 
@@ -166,48 +183,73 @@ run_dependency_checks()
 
 os.makedirs(dist_dir, exist_ok=True)
 
+# 正式 exe 图标唯一来源（与 MagosServer.spec 一致）
+icon_path = os.path.join(repo_root, "reference", "magosmaster-app-icon.ico")
+if not os.path.isfile(icon_path):
+    raise FileNotFoundError(
+        f"App icon not found: {icon_path}. "
+        "Place the official MAGOSMASTER icon at reference/magosmaster-app-icon.ico"
+    )
+
 # 使用仓库内 MagosServer.spec（含 datas/hiddenimports/excludes），避免以 app.py 直跑时 PyInstaller 覆盖 spec。
 spec_path = os.path.join(base_path, "MagosServer.spec")
 if not os.path.isfile(spec_path):
     raise FileNotFoundError(f"PyInstaller spec not found: {spec_path}")
 
-exe_name = dated_exe_basename()
-# spec 内固定 name=MagosServer；PyInstaller 不允许对 .spec 再传 --name，打包后重命名。
-pyi_exe_stem = "MagosServer"
+root = Path(repo_root)
+version = (root / "VERSION").read_text(encoding="utf-8").strip()
+if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    raise RuntimeError("VERSION must be a numeric version such as 1.0.0")
+changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+pending = re.search(r"(?ms)^## 未发布\s*\n(.*?)(?=^## |\Z)", changelog)
+release = re.search(rf"(?ms)^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## |\Z)", changelog)
+if not pending or pending.group(1).strip():
+    raise RuntimeError("CHANGELOG.md 未发布 must be present and empty before packaging; move its changes into the version section")
+if not release or not re.search(r"(?m)^-\s+\S", release.group(1)):
+    raise RuntimeError(f"CHANGELOG.md needs nonempty notes for version {version}")
+now = datetime.now(timezone(timedelta(hours=8)))
+build_id = now.strftime("%Y%m%d-%H%M%S-%f")
+info = {"version": version, "kind": "archived", "build_id": build_id,
+        "built_at": now.isoformat(timespec="seconds"), "notes": release.group(1).strip()}
+exe_out = root / "dist" / f"MagosBlocky-v{version}-{build_id}.exe"
+if exe_out.exists():
+    raise FileExistsError(exe_out)
 
-args = [
-    spec_path,
-    "--clean",
-    "--noconfirm",
-    f"--distpath={dist_dir}",
-    f"--workpath={work_dir}",
-]
+frontend = root / "MagosFrontend" / "Magos_Webpack_V3"
+sys.path.insert(0, str(root))
+import build_frontend
+build_frontend._assert_frontend_build_gate(frontend)
 
-# Run
-print("Starting frontend build+deploy before PyInstaller...")
-if not os.path.exists(frontend_build_script):
-    raise FileNotFoundError(f"Frontend build script not found: {frontend_build_script}")
-
-subprocess.run(
-    [sys.executable, frontend_build_script],
-    cwd=repo_root,
-    check=True,
-)
-
-print("Starting PyInstaller build...")
-print(f"Output target: {exe_name}.exe")
-print(f"Command args: {args}")
-PyInstaller.__main__.run(args)
-validate_pyinstaller_warning_file(pyi_exe_stem)
-print("Dependency self-check passed.")
-
-built_exe = os.path.join(dist_dir, f"{pyi_exe_stem}.exe")
-exe_out = os.path.join(dist_dir, f"{exe_name}.exe")
-if not os.path.isfile(built_exe):
-    raise RuntimeError(f"PyInstaller output not found: {built_exe}")
-if os.path.abspath(built_exe) != os.path.abspath(exe_out):
-    if os.path.isfile(exe_out):
-        os.remove(exe_out)
-    os.replace(built_exe, exe_out)
-    print(f"Renamed deliverable: {built_exe} -> {exe_out}")
+with build_stage(root / "dist" / f"magos-build-{build_id}") as stage:
+    web = stage / "web"
+    subprocess.run(
+        [shutil.which("npm") or "npm", "run", "build", "--", "--output-path", str(web)],
+        cwd=frontend, check=True,
+    )
+    build_frontend._scan_dist_js_for_debug_residue(web)
+    action_html = (web / "action.html").read_text(encoding="utf-8")
+    for marker in ("ActionWorkbench", "BtnActionWorkbenchBack"):
+        if marker not in action_html:
+            raise RuntimeError(f"Action workbench build missing {marker}")
+    (web / "data.json").unlink(missing_ok=True)
+    os.environ["MAGOS_WEB_DIR"] = str(web)
+    info_path = stage / "build_info.json"
+    info_path.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.environ["MAGOS_BUILD_INFO_FILE"] = str(info_path)
+    build_work_dir = str(stage / "work")
+    args = [spec_path, "--noconfirm", f"--distpath={stage / 'output'}", f"--workpath={build_work_dir}"]
+    print(f"Building {exe_out.name} ({build_id})")
+    PyInstaller.__main__.run(args)
+    validate_pyinstaller_warning_file("MagosServer", build_work_dir)
+    built_exe = stage / "output" / "MagosServer.exe"
+    if not built_exe.is_file():
+        raise RuntimeError(f"PyInstaller output not found: {built_exe}")
+    digest = hashlib.sha256(built_exe.read_bytes()).hexdigest()
+    os.rename(built_exe, exe_out)
+    try:
+        with (root / "BUILD_HISTORY.md").open("a", encoding="utf-8") as history:
+            history.write(f"\n- {info['built_at']} | v{version} | {build_id} | {exe_out.name} | SHA256 `{digest}`\n")
+    except Exception:
+        exe_out.unlink()
+        raise
 print(f"Done. Output: {exe_out}")

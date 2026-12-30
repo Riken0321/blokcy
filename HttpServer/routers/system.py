@@ -1,21 +1,22 @@
 """App lifecycle, frontend pages, preferences, licensing and tunnel routes."""
 
 from HttpServer.mylib import ui_prefs
+from HttpServer.mylib.rehab_lan import LanCamera
 
 
 def register(app, server):
+    server.lan_camera = LanCamera()
+    app.add_url_rule("/api/rehab/lan", view_func=server.manage_lan_camera, methods=["POST", "DELETE"])
     app.add_url_rule("/favicon.ico", view_func=server.serve_favicon, methods=["GET"])
     app.add_url_rule("/api/tunnel/start", view_func=server.tunnel_start, methods=["POST"])
     app.add_url_rule("/api/tunnel/status", view_func=server.tunnel_status, methods=["GET"])
     app.add_url_rule("/api/tunnel/stop", view_func=server.tunnel_stop, methods=["POST"])
     app.add_url_rule("/bundle.js", view_func=server.serve_frontend_bundle, methods=["GET"])
     app.add_url_rule("/action", view_func=server.action_index, methods=["GET"])
+    app.add_url_rule("/static/action.html", endpoint="legacy_action", redirect_to="/action")
     app.add_url_rule("/api/build-info", view_func=server.build_info, methods=["GET"])
-    app.add_url_rule(
-        "/models/<path:filename>",
-        view_func=server.serve_frontend_model,
-        methods=["GET"],
-    )
+    for rule in ("/models/<path:filename>", "/static/models/<path:filename>"):
+        app.add_url_rule(rule, view_func=server.serve_frontend_model, methods=["GET"])
     app.add_url_rule(
         "/static/data.json",
         endpoint="canonical_static_data_json",

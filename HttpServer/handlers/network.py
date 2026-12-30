@@ -1,6 +1,7 @@
 """Local tunnel administration, network setup and the Blockly cloud proxy."""
 
 import os
+import re
 import threading
 import time
 
@@ -11,8 +12,10 @@ from HttpServer.mylib import tunnel
 
 
 CLOUD_PROXY_TIMEOUT_SECONDS = 30
-CLOUD_PROXY_BASE_URL = os.environ.get("MAGOS_AI_BASE", "https://magos-hk.cenjiawen.com").rstrip("/")
+CLOUD_PROXY_BASE_URL = os.environ.get("MAGOS_AI_BASE", "http://192.168.50.142:8000").rstrip("/")
 CLOUD_PROXY_UPSTREAM_PATHS = {
+    "book_lists": "/api/book-lists",
+    "import_story": "/api/ebook/import-json",
     "auth_login": "/api/auth/login",
     "auth_me": "/api/auth/me",
     "auth_logout": "/api/auth/logout",
@@ -51,7 +54,7 @@ class NetworkHandlers:
     def _tunnel_manager(self):
         manager = getattr(self, "_local_tunnel", None)
         if manager is None:
-            manager = tunnel.LocalTunnelManager(getattr(self, "_port", 5500))
+            manager = tunnel.LocalTunnelManager(getattr(self, "_port", 5000))
             self._local_tunnel = manager
         return manager
 
@@ -62,6 +65,25 @@ class NetworkHandlers:
                 403,
             )
         return None
+
+    def manage_lan_camera(self):
+        denied = self._tunnel_admin_denied()
+        if denied:
+            return denied
+        if request.method == "DELETE":
+            self.lan_camera.stop()
+            return jsonify(stopped=True)
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify(code="invalid_request"), 400
+        try:
+            return jsonify(self.lan_camera.start(data.get("address")))
+        except ValueError as exc:
+            return jsonify(code=str(exc)), 400
+        except (OSError, SystemExit):
+            # Werkzeug signals a failed bind via SystemExit.
+            self.app.logger.exception("Could not start LAN camera")
+            return jsonify(code="lan_start_failed"), 503
 
     def tunnel_start(self):
         denied = self._tunnel_admin_denied()
@@ -123,24 +145,15 @@ class NetworkHandlers:
             print(f"[Network] Background task failed: {e}")
 
     def network_login(self):
-        """
-        POST /api/network/login
-        Handle network authentication requests.
-        """
+        """Validate the network settings before queuing a BLE write."""
         try:
-            # 1. JSON Parsing Check
-            if not request.is_json:
-                return jsonify({"ok": False, "action": "login", "error": "invalid json"}), 400
-
-            data = request.get_json()
+            data = request.get_json() if request.is_json else None
             if not data:
                 return jsonify({"ok": False, "action": "login", "error": "invalid json"}), 400
 
-            # 2. Action Check
             if data.get("action") != "login":
                 return jsonify({"ok": False, "action": "login", "error": "invalid action"}), 400
 
-            # 3. Parameter Presence Check
             account = data.get("account")
             password = data.get("password")
 
@@ -150,7 +163,7 @@ class NetworkHandlers:
             if not isinstance(password, str) or not password:
                 return jsonify({"ok": False, "action": "login", "error": "password must be 6~63 bytes"}), 400
 
-            # 4. Length Check (UTF-8 Bytes)
+            # The device limits bytes, not the number of characters.
             account_bytes = len(account.encode('utf-8'))
             password_bytes = len(password.encode('utf-8'))
 
@@ -160,19 +173,15 @@ class NetworkHandlers:
             if not (6 <= password_bytes <= 63):
                 return jsonify({"ok": False, "action": "login", "error": "password must be 6~63 bytes"}), 400
 
-            # 5. Business Logic (Placeholder)
-            # Log securely (mask password)
             masked_account = account[:2] + "***" + account[-2:] if len(account) > 4 else account
             print(f"[Network] Login request received. Account: {masked_account}, PwdLen: {password_bytes}")
 
-            # Trigger background task
             threading.Thread(
                 target=self._network_login_background,
                 args=(account, password),
                 daemon=True
             ).start()
 
-            # 6. Response
             return jsonify({
                 "ok": True,
                 "action": "login",
@@ -189,16 +198,16 @@ class NetworkHandlers:
         try:
             # Simulate network delay
             time.sleep(1)
-            print(f"[Network] Sending WiFi credentials to Robot via BLE...")
+            print("[Network] Sending WiFi credentials to Robot via BLE...")
 
             if self.magos:
                 success = self.magos.send_wifi_config(account, password)
                 if success:
                     print(f"[Network] WiFi config sent successfully for {account[:2]}***")
                 else:
-                    print(f"[Network] Failed to send WiFi config (BLE not ready)")
+                    print("[Network] Failed to send WiFi config (BLE not ready)")
             else:
-                print(f"[Network] Magos instance not found")
+                print("[Network] Magos instance not found")
 
         except Exception as e:
             print(f"[Network] Background login failed: {e}")
@@ -217,13 +226,28 @@ class NetworkHandlers:
         if authorization:
             headers["Authorization"] = authorization
         json_body = request.get_json(silent=True) if request.is_json else None
+        options = {"json": json_body}
+        if operation == "import_story":
+            if request.args and (set(request.args) != {"book_list_id"}
+                                 or len(request.args.getlist("book_list_id")) != 1
+                                 or not re.fullmatch(r"[1-9][0-9]*", request.args["book_list_id"])):
+                return jsonify(message="书单 ID 无效"), 400
+            if not isinstance(json_body, dict):
+                return jsonify(message="请提交 JSON 对象"), 400
+            body = request.get_data()
+            if len(body) > 10 * 1024 * 1024:
+                return jsonify(message="原书 JSON 超过 10 MiB"), 400
+            headers["Content-Type"] = "application/json"
+            options = {"data": body, "allow_redirects": False}
+        elif operation == "book_lists":
+            options = {"allow_redirects": False}
         try:
             upstream = requests.request(
                 request.method,
                 f"{CLOUD_PROXY_BASE_URL}{upstream_path}",
                 headers=headers,
                 params=request.args,
-                json=json_body,
+                **options,
                 timeout=CLOUD_PROXY_TIMEOUT_SECONDS,
             )
         except requests.RequestException as exc:

@@ -39,25 +39,42 @@ def seed_action_labels(action_map, action_key, display_name):
     action_map[key] = {"hans": name, "hant": name, "en": preserved_en or name}
 
 
+def _factory_display_name(path, fallback: str) -> str:
+    """Use the group name from the V2 file."""
+    try:
+        with open(path, encoding="utf-8-sig") as handle:
+            group = json.load(handle)
+        return str(group.get("name") or fallback).strip() or fallback
+    except Exception:
+        # Unreadable files remain visible so the detail endpoint can report the error.
+        pass
+    return fallback
+
+
 class ActionGroupCatalog:
     def __init__(self, actions_dir, registry_path, bundled_manifest_path):
         self._actions_dir = actions_dir
         self._registry_path = registry_path
         self._bundled_manifest_path = bundled_manifest_path
 
-    def load_registry(self):
-        if not os.path.exists(self._registry_path):
+    def load_registry(self, *, strict=False):
+        """Packaging must not interpret an unreadable registry as an empty user library."""
+        if not strict and not os.path.exists(self._registry_path):
             return {"items": []}
         try:
             with open(self._registry_path, "r", encoding="utf-8") as handle:
                 payload = json.load(handle)
         except Exception:
+            if strict:
+                raise
             return {"items": []}
 
         if isinstance(payload, list):
             payload = {"items": payload}
         items = payload.get("items") if isinstance(payload, dict) else None
         if not isinstance(items, list):
+            if strict:
+                raise ValueError(f"Invalid action registry: {self._registry_path}")
             return {"items": []}
 
         entries = []
@@ -77,8 +94,12 @@ class ActionGroupCatalog:
                 except (TypeError, ValueError):
                     created_at = 0
             else:
+                if strict:
+                    raise ValueError(f"Invalid action registry entry: {self._registry_path}")
                 continue
 
+            if strict and not action_id:
+                raise ValueError(f"Missing action id in {self._registry_path}")
             if not action_id or action_id in seen:
                 continue
             seen.add(action_id)
@@ -89,6 +110,46 @@ class ActionGroupCatalog:
                 "selectable": selectable,
             })
         return {"items": entries}
+
+    def registry_by_id(self) -> dict[str, dict]:
+        """Index the normalized registry once per operation. Factory files have no entry."""
+        return {item["id"].strip(): item for item in self.load_registry()["items"]}
+
+    def _filenames_newest_first(self) -> list[str]:
+        filenames = [name for name in os.listdir(self._actions_dir) if name.endswith(".json")]
+        return sorted(
+            filenames,
+            key=lambda name: os.path.getmtime(os.path.join(self._actions_dir, name)),
+            reverse=True,
+        )
+
+    def list_actions(self) -> list[dict]:
+        registered = self.registry_by_id()
+        if not os.path.isdir(self._actions_dir):
+            return []
+
+        actions = []
+        for filename in self._filenames_newest_first():
+            action_id = sanitize_name(filename[:-5])
+            if not action_id:
+                continue
+            path = os.path.join(self._actions_dir, filename)
+            entry = registered.get(action_id)
+            name = entry["name"] if entry else _factory_display_name(path, action_id)
+            try:
+                modified_at = int(os.path.getmtime(path) * 1000)
+            except OSError:
+                modified_at = 0
+            actions.append({
+                "id": action_id,
+                "name": name,
+                "created_at": modified_at,
+                "mtime": modified_at,
+                "factory": entry is None,
+                "deletable": entry is not None,
+                "selectable": entry["selectable"] if entry else True,
+            })
+        return actions
 
     def _save_registry(self, payload):
         os.makedirs(os.path.dirname(self._registry_path), exist_ok=True)
@@ -145,26 +206,26 @@ class ActionGroupCatalog:
         except Exception as exc:
             print(f"[LoadActionGroup] seed action_map merge failed: {exc}")
 
-    def rebuild_manifest(self, load_manifest):
+    def rebuild_manifest(self, load_manifest, reset_ids=()):
         """Read the action files and replace just the action-related manifest fields."""
         if not os.path.exists(self._actions_dir):
             print("缺失 actions_group 文件")
             return None
 
-        filenames = [name for name in os.listdir(self._actions_dir) if name.endswith(".json")]
-        filenames.sort(
-            key=lambda name: os.path.getmtime(os.path.join(self._actions_dir, name)),
-            reverse=True,
-        )
+        filenames = self._filenames_newest_first()
         payload = load_manifest()
         if not isinstance(payload, dict):
             payload = {"music": []}
+        # Discard stale user labels for replaced IDs before merging factory translations.
+        if reset_ids and isinstance(payload.get("action_map"), dict):
+            for key in reset_ids:
+                payload["action_map"].pop(key, None)
         self._merge_bundled_labels(payload)
 
         existing_names = {}
         if isinstance(payload.get("actions"), list):
             for action in payload["actions"]:
-                if isinstance(action, list) and len(action) >= 2:
+                if isinstance(action, list) and len(action) >= 2 and str(action[1]) not in reset_ids:
                     existing_names[str(action[1])] = action[0]
 
         if not isinstance(payload.get("action_map"), dict):

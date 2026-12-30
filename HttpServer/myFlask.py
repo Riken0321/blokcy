@@ -1,8 +1,10 @@
 """Assemble the Magos Flask application and start its HTTP server."""
 
 import asyncio as asyncio
+import errno
 import logging
 import os
+import socket
 import sys
 import threading
 import uuid
@@ -39,6 +41,28 @@ WAITRESS = serve is not None
 SERVERLOG = True
 
 
+def reserve_listener(host, port):
+    """Keep the actual socket through Waitress startup, including on fallback."""
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    listener = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        # Waitress normally enables SO_REUSEADDR, allowing two Windows servers
+        # to listen on the same address and deliver the previous build's UI.
+        if sys.platform == "win32":
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            listener.bind((host, port))
+        except OSError as exc:
+            # Windows may report WSAEACCES for an existing exclusive listener.
+            if exc.errno != errno.EADDRINUSE and getattr(exc, "winerror", None) not in (10013, 10048):
+                raise
+            listener.bind((host, 0))
+        return listener
+    except Exception:
+        listener.close()
+        raise
+
+
 class FlaskApp(
     ApplicationLifecycle,
     FrontendHandlers,
@@ -58,7 +82,7 @@ class FlaskApp(
     def __init__(
         self,
         _host="0.0.0.0",
-        _port=5001,
+        _port=5000,
         _debug=True,
         _threaded=True,
         *,
@@ -94,12 +118,15 @@ class FlaskApp(
             self.run(open_browser=open_browser)
 
     def _init_data(self):
+        reset_ids = ()
         if getattr(sys, "frozen", False):
+            from pathlib import Path
+            from HttpServer.services.action_upgrade import sync_factory_actions
+
             data_paths.migrate_legacy_beside_exe()
-        # Seed the persistent folders before building the shared manifest.
-        self._ensure_persistent_actions_dir_seeded()
+            reset_ids = sync_factory_actions(Path(self.actions_group_path), Path(data_paths.get_data_root()))
         self._ensure_frozen_exe_music_manifest_seed()
-        self.LoadActionGroup()
+        self.LoadActionGroup(reset_ids)
 
     def _init_logging(self):
         if SERVERLOG:
@@ -142,20 +169,19 @@ class FlaskApp(
 
     def run(self, open_browser=None):
         """Start Waitress/Flask HTTP server (blocking)."""
-        url = ui_prefs.build_open_url(f"http://localhost:{self._port}", self._launch_id)
         self.testdefuntion()
-
         if open_browser is None:
             open_browser = not os.environ.get("NO_BROWSER")
-        if open_browser:
-            self._launch_guide_pending = True
-            threading.Thread(
-                target=self.open_broweser, args=(url,), daemon=True
-            ).start()
-
-        _access_logger.info("Server started %s", url)
+        listener = reserve_listener(self._host, self._port) if WAITRESS else None
         try:
-            if not WAITRESS:
+            if listener is not None:
+                self._port = listener.getsockname()[1]
+            url = ui_prefs.build_open_url(f"http://localhost:{self._port}", self._launch_id)
+            if open_browser or getattr(sys, "frozen", False):
+                self._launch_guide_pending = bool(open_browser)
+                threading.Thread(target=self._open_browser_when_ready, args=(url, open_browser), daemon=True).start()
+            _access_logger.info("Server starting %s", url)
+            if listener is None:
                 self.app.run(
                     host=self._host,
                     port=self._port,
@@ -163,11 +189,10 @@ class FlaskApp(
                     threaded=self._threaded,
                 )
             else:
-                serve(self.app, host=self._host, port=self._port, threads=4)
+                serve(self.app, sockets=[listener], threads=4)
         except KeyboardInterrupt:
             _access_logger.info("Server shutdown")
             self._cleanup_before_exit()
-        except Exception as e:
-            logging.error("Server error: %s", e)
-            print("Server error:", str(e))
-            input("按回车退出...")
+        finally:
+            if listener is not None:
+                listener.close()

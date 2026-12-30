@@ -5,6 +5,13 @@ import time
 import uuid
 
 
+def _song_count(payload: dict) -> int:
+    try:
+        return max(0, int(payload.get("count") or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 class MusicSync:
     """Track device-reported music catalogs and synchronization watchdogs."""
 
@@ -53,52 +60,31 @@ class MusicSync:
         target_slot = self._normalize_robot_slot(slot or "A", "A")
         with self._music_sync_changed:
             state = self._slot_sync_state_locked(target_slot)
-            changed = False
-            target_state = None
+            updates = {}
             if sync_session_id is not None:
-                next_id = str(sync_session_id or "")
-                if next_id != state.get("sync_session_id"):
-                    state["sync_session_id"] = next_id
-                    changed = True
+                updates["sync_session_id"] = str(sync_session_id or "")
             elif ensure_session and not state.get("sync_session_id"):
-                state["sync_session_id"] = uuid.uuid4().hex
-                changed = True
+                updates["sync_session_id"] = uuid.uuid4().hex
 
             if sync_state is not None:
-                next_state = str(sync_state or "idle").strip().lower() or "idle"
-                target_state = next_state
-                if next_state != state.get("sync_state"):
-                    state["sync_state"] = next_state
-                    changed = True
-
+                updates["sync_state"] = str(sync_state or "idle").strip().lower() or "idle"
             if slot is not None:
-                next_slot = self._normalize_robot_slot(slot, target_slot)
-                if next_slot != state.get("slot"):
-                    state["slot"] = next_slot
-                    changed = True
-
+                updates["slot"] = self._normalize_robot_slot(slot, target_slot)
             if message is not None:
-                next_msg = str(message)
-                if next_msg != state.get("message"):
-                    state["message"] = next_msg
-                    changed = True
-
+                updates["message"] = str(message)
             if error is not None:
-                next_error = str(error) if error else None
-                if next_error != state.get("error"):
-                    state["error"] = next_error
-                    changed = True
+                updates["error"] = str(error) if error else None
             elif sync_state is not None and str(sync_state).lower() != "error":
-                if state.get("error") is not None:
-                    state["error"] = None
-                    changed = True
+                updates["error"] = None
 
-            if changed:
+            # Duplicate notifications do not advance the version seen by clients.
+            if any(state.get(key) != value for key, value in updates.items()):
+                state.update(updates)
                 state["updated_at"] = time.time()
                 self._music_sync_version += 1
                 self._music_sync_changed.notify_all()
 
-            if target_state in {"done", "error", "idle"}:
+            if updates.get("sync_state") in {"done", "error", "idle"}:
                 self._cancel_music_sync_watchdog_locked(target_slot)
 
             return dict(state)
@@ -169,92 +155,51 @@ class MusicSync:
             if sync_session_id and sync_state == "syncing":
                 self._schedule_music_sync_watchdog_locked(sync_session_id, norm_slot)
 
+    def _log_music_sync_result(self, slot: str, count: int):
+        path = self._music_data_json_path()
+        manifest_count = 0
+        try:
+            manifest = self._load_music_manifest()
+            manifest_count = len(self._get_music_list_for_slot(manifest, slot))
+        except Exception as exc:
+            print(f"[Music] Manifest read failed after sync done: {exc}")
+        print(
+            f"[Music] Sync done slot={slot} event_count={count} "
+            f"manifest_count={manifest_count} path={path}"
+        )
+
     def _on_ble_music_update(self, slot_id, payload):
-        resolved_slot = self._normalize_robot_slot(slot_id, "A")
-        event_name = ""
+        slot = self._normalize_robot_slot(slot_id, "A")
         if isinstance(payload, dict):
-            event_name = str(payload.get("event") or "").strip().lower()
-            payload_slot = str(payload.get("slot") or "").strip().upper()
-            if payload_slot:
-                resolved_slot = self._normalize_robot_slot(payload_slot, resolved_slot)
-        elif isinstance(payload, list):
-            event_name = "music_sync_progress"
+            event = str(payload.get("event") or "").strip().lower()
+            reported_slot = str(payload.get("slot") or "").strip().upper()
+            if reported_slot:
+                slot = self._normalize_robot_slot(reported_slot, slot)
         else:
-            event_name = "music_sync_progress"
+            # Older workers sent the music list instead of an event object.
+            event = "music_sync_progress"
+            payload = {}
 
-        if event_name in {"music_sync_start"}:
-            self._emit_music_sync_state(
-                sync_state="syncing",
-                message="device music sync started",
-                error=None,
-                slot=resolved_slot,
-                ensure_session=True,
-            )
-            self._refresh_music_sync_watchdog(resolved_slot)
-            return
-
-        if event_name in {"music_sync_progress"}:
-            count = 0
-            if isinstance(payload, dict):
-                try:
-                    count = int(payload.get("count") or 0)
-                except Exception:
-                    count = 0
-            self._emit_music_sync_state(
-                sync_state="syncing",
-                message=f"syncing songs: {max(0, count)}",
-                error=None,
-                slot=resolved_slot,
-                ensure_session=True,
-            )
-            self._refresh_music_sync_watchdog(resolved_slot)
-            return
-
-        if event_name in {"music_sync_done"}:
-            count = 0
-            if isinstance(payload, dict):
-                try:
-                    count = int(payload.get("count") or 0)
-                except Exception:
-                    count = 0
-            manifest_count = 0
-            manifest_path = self._music_data_json_path()
-            try:
-                manifest = self._load_music_manifest()
-                manifest_count = len(self._get_music_list_for_slot(manifest, resolved_slot))
-            except Exception as manifest_exc:
-                print(f"[Music] Manifest read failed after sync done: {manifest_exc}")
-            print(
-                f"[Music] Sync done slot={resolved_slot} event_count={max(0, count)} "
-                f"manifest_count={max(0, manifest_count)} path={manifest_path}"
-            )
-            self._emit_music_sync_state(
-                sync_state="done",
-                message=f"device music sync done: {max(0, count)} songs",
-                error=None,
-                slot=resolved_slot,
-                ensure_session=True,
-            )
-            return
-
-        if event_name in {"music_sync_error"}:
-            error_text = ""
-            if isinstance(payload, dict):
-                error_text = str(payload.get("error") or "")
-            self._emit_music_sync_state(
-                sync_state="error",
-                message="device music sync failed",
-                error=error_text or "music sync error",
-                slot=resolved_slot,
-                ensure_session=True,
-            )
-            return
+        state = "syncing"
+        error = None
+        if event == "music_sync_start":
+            message = "device music sync started"
+        elif event == "music_sync_progress":
+            message = f"syncing songs: {_song_count(payload)}"
+        elif event == "music_sync_done":
+            count = _song_count(payload)
+            self._log_music_sync_result(slot, count)
+            state = "done"
+            message = f"device music sync done: {count} songs"
+        elif event == "music_sync_error":
+            state = "error"
+            message = "device music sync failed"
+            error = str(payload.get("error") or "") or "music sync error"
+        else:
+            message = "device music sync updating"
 
         self._emit_music_sync_state(
-            sync_state="syncing",
-            message="device music sync updating",
-            error=None,
-            slot=resolved_slot,
-            ensure_session=True,
+            sync_state=state, message=message, error=error, slot=slot, ensure_session=True,
         )
-        self._refresh_music_sync_watchdog(resolved_slot)
+        if state == "syncing":
+            self._refresh_music_sync_watchdog(slot)

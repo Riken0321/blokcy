@@ -20,6 +20,7 @@ TUNNEL_ALLOWED_ROUTES = frozenset(
     {
         ("GET", "/to_habcam"),
         ("GET", "/static/magos-client-presence.js"),
+        ("GET", "/static/rehab/blaze_face_short_range.tflite"),
         ("GET", "/favicon.ico"),
         ("GET", "/api/app/client/ping"),
         ("POST", "/api/app/client/ping"),
@@ -55,6 +56,8 @@ def is_allowed_tunnel_route(method, path):
     m = str(method or "GET").upper()
     if m == "HEAD":
         m = "GET"
+    if m == "GET" and path.startswith("/static/rehab/") and path.endswith((".js", ".mjs", ".wasm", ".task")):
+        return path.rsplit("/", 1)[0] == "/static/rehab"
     return (m, str(path or "")) in TUNNEL_ALLOWED_ROUTES
 
 

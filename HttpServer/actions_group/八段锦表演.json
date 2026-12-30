@@ -1,212 +1,136 @@
 {
-  "start_delay": 24.0,
+  "_comment": "MagosAction V2 | UTF-8 | 0~5:右手、右臂、右肩、左手、左臂、左肩 | joint_angles:六个整数角度 -90~90°,0°为中位 | speed:10~1000 | emoji:0~7,null不改变 | 秒:先等start_delay_s,逐帧先表情再六轴,每帧等待0.3+gap_after_s,末帧含收尾【越界取最近端点 13 处】",
+  "version": 2,
+  "name": "八段锦表演",
+  "joint_angles_unit": "signed_degree",
+  "servo_ids": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "music": "",
+  "start_delay_s": 24.0,
+  "frame_buffer_s": 0.3,
   "frames": [
     {
-      "action_name": "八段锦表演 1",
-      "duration": 3.0,
-      "speed": 300,
-      "image_path": "action_groups\\八段锦表演.png",
       "joint_angles": [
-        607,
-        306,
-        304,
-        471,
-        713,
-        748,
-        720,
-        420,
-        510,
-        500
+        -76,
+        -80,
+        -90,
+        -71,
+        -90,
+        -90
       ],
-      "switch_data": 1,
-      "sync": false,
-      "type": "motion",
-      "voice": "",
-      "emoji": 7
+      "speed": 300,
+      "emoji": 7,
+      "gap_after_s": 3.0
     },
     {
-      "action_name": "八段锦表演 2",
-      "duration": 3.0,
-      "speed": 300,
-      "image_path": "action_groups\\八段锦表演.png",
       "joint_angles": [
-        307,
-        736,
-        591,
-        744,
-        261,
-        455,
-        720,
-        420,
-        510,
-        500
+        30,
+        71,
+        7,
+        25,
+        68,
+        -1
       ],
-      "switch_data": 1,
-      "sync": false,
-      "type": "motion",
-      "voice": "",
-      "emoji": 7
+      "speed": 300,
+      "emoji": 7,
+      "gap_after_s": 3.0
     },
     {
-      "action_name": "八段锦表演 3",
-      "duration": 3.0,
-      "speed": 300,
-      "image_path": "action_groups\\八段锦表演.png",
       "joint_angles": [
-        357,
-        504,
-        571,
-        376,
-        649,
-        686,
-        720,
-        420,
-        510,
-        500
+        12,
+        -11,
+        0,
+        -90,
+        -69,
+        -83
       ],
-      "switch_data": 1,
-      "sync": false,
-      "type": "motion",
-      "voice": "",
-      "emoji": 7
+      "speed": 300,
+      "emoji": 7,
+      "gap_after_s": 3.0
     },
     {
-      "action_name": "八段锦表演 4",
-      "duration": 3.0,
-      "speed": 300,
-      "image_path": "action_groups\\八段锦表演.png",
       "joint_angles": [
-        308,
-        734,
-        575,
-        645,
-        731,
-        496,
-        720,
-        420,
-        510,
-        500
+        30,
+        71,
+        1,
+        -10,
+        -90,
+        -16
       ],
-      "switch_data": 1,
-      "sync": false,
-      "type": "motion",
-      "voice": "",
-      "emoji": 7
+      "speed": 300,
+      "emoji": 7,
+      "gap_after_s": 3.0
     },
     {
-      "action_name": "八段锦表演 5",
-      "duration": 3.0,
-      "speed": 300,
-      "image_path": "action_groups\\八段锦表演.png",
       "joint_angles": [
-        312,
-        404,
-        578,
-        788,
-        657,
-        495,
-        720,
-        420,
-        510,
-        500
+        28,
+        -46,
+        2,
+        41,
+        -72,
+        -16
       ],
-      "switch_data": 1,
-      "sync": false,
-      "type": "motion",
-      "voice": "",
-      "emoji": 7
+      "speed": 300,
+      "emoji": 7,
+      "gap_after_s": 3.0
     },
     {
-      "action_name": "八段锦表演 6",
-      "duration": 3.0,
-      "speed": 300,
-      "image_path": "action_groups\\八段锦表演.png",
       "joint_angles": [
-        402,
-        360,
-        505,
-        382,
-        628,
-        527,
-        720,
-        420,
-        510,
-        500
+        -4,
+        -61,
+        -24,
+        -90,
+        -62,
+        -27
       ],
-      "switch_data": 1,
-      "sync": false,
-      "type": "motion",
-      "voice": "",
-      "emoji": 7
+      "speed": 300,
+      "emoji": 7,
+      "gap_after_s": 3.0
     },
     {
-      "action_name": "八段锦表演 7",
-      "duration": 3.0,
-      "speed": 300,
-      "image_path": "action_groups\\八段锦表演.png",
       "joint_angles": [
-        404,
-        259,
-        431,
-        665,
-        743,
-        617,
-        720,
-        420,
-        510,
-        500
+        -4,
+        -90,
+        -50,
+        -2,
+        -90,
+        -59
       ],
-      "switch_data": 1,
-      "sync": false,
-      "type": "motion",
-      "voice": "",
-      "emoji": 7
+      "speed": 300,
+      "emoji": 7,
+      "gap_after_s": 3.0
     },
     {
-      "action_name": "八段锦表演 8",
-      "duration": 3.0,
-      "speed": 300,
-      "image_path": "action_groups\\八段锦表演.png",
       "joint_angles": [
-        400,
-        252,
-        279,
-        371,
-        668,
-        649,
-        720,
-        420,
-        510,
-        500
+        -3,
+        -90,
+        -90,
+        -90,
+        -76,
+        -70
       ],
-      "switch_data": 1,
-      "sync": false,
-      "type": "motion",
-      "voice": "",
-      "emoji": 7
+      "speed": 300,
+      "emoji": 7,
+      "gap_after_s": 3.0
     },
     {
-      "action_name": "八段锦表演 9",
-      "duration": 3.0,
-      "speed": 300,
-      "image_path": "action_groups\\八段锦表演.png",
       "joint_angles": [
-        404,
-        263,
-        478,
-        660,
-        737,
-        545,
-        720,
-        420,
-        510,
-        500
+        -4,
+        -90,
+        -33,
+        -4,
+        -90,
+        -33
       ],
-      "switch_data": 1,
-      "sync": false,
-      "type": "motion",
-      "voice": "",
-      "emoji": 7
+      "speed": 300,
+      "emoji": 7,
+      "gap_after_s": 3.0
     }
   ]
 }

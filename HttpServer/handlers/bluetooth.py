@@ -12,6 +12,40 @@ import time
 from flask import jsonify, request
 
 from HttpServer.mylib import BLE, ble_debug
+from HttpServer.services import ble_connection
+
+
+async def _load_radios():
+    from winrt.windows.devices.radios import Radio
+
+    radios = await Radio.get_radios_async()
+    return [
+        {
+            "name": str(getattr(radio, "name", "")),
+            "kind": str(getattr(radio, "kind", "")),
+            "state": str(getattr(radio, "state", "")),
+        }
+        for radio in radios
+    ]
+
+
+def _radio_diagnostics() -> dict:
+    result = {"available": False, "entries": [], "error": ""}
+    if platform.system().lower() != "windows":
+        return result
+    try:
+        try:
+            entries = asyncio.run(_load_radios())
+        except RuntimeError:
+            loop = asyncio.new_event_loop()
+            try:
+                entries = loop.run_until_complete(_load_radios())
+            finally:
+                loop.close()
+        result.update(available=True, entries=entries)
+    except Exception as exc:
+        result["error"] = str(exc)
+    return result
 
 
 class BluetoothHandlers:
@@ -57,75 +91,60 @@ class BluetoothHandlers:
         s = str(raw or default).strip().upper()
         return s if s in self.ROBOT_SLOTS else default
 
+    def _unique_robot_slots(self, values) -> list[str]:
+        """Drop unknown and repeated slots while retaining the requested order."""
+        slots = []
+        for value in values:
+            slot = self._normalize_robot_slot(value, "")
+            if slot and slot not in slots:
+                slots.append(slot)
+        return slots
+
     def BLE_State(self):
         if self.magos.BLE_worker.is_connected():
             return ["True"]
         return ["False"]
 
+    def _scan_records(self, devices):
+        """Both Bleak objects and cached dictionaries can be returned by a scan."""
+        records = []
+        for device in devices or ():
+            if isinstance(device, dict):
+                name = device.get("name")
+                address = device.get("address")
+                rssi = device.get("rssi")
+            else:
+                name = getattr(device, "name", "")
+                address = getattr(device, "address", "")
+                rssi = getattr(device, "rssi", None)
+
+            name = str(name or "").strip()
+            if not name or self._is_mac_address_text(name):
+                continue
+            try:
+                rssi = int(rssi) if rssi is not None else None
+            except (TypeError, ValueError):
+                rssi = None
+            records.append({
+                "address": str(address or "").strip().upper() or name,
+                "name": name,
+                "display_name": name,
+                "rssi": rssi,
+            })
+        return records
+
     def BLE_Refresh(self):
         """Refresh BLE device list."""
         try:
             if not self.BLE_worker or not self.BLE_worker.loop:
-                 print("ERROR: BLE_worker or loop not initialized")
-                 return self._ble_error_response(
-                     "ble_unavailable",
-                     "BLE system not ready",
-                     500,
-                     stage="scan",
-                 )
+                print("ERROR: BLE_worker or loop not initialized")
+                return self._ble_error_response("ble_unavailable", "BLE system not ready")
 
-            future = asyncio.run_coroutine_threadsafe(
-                self.magos.BLE_worker.scan(),
-                self.magos.BLE_worker.loop
-            )
-
-            devices = future.result(timeout=8)
-            device_list = []
-            filtered_out = 0
-            for item in devices or []:
-                if isinstance(item, dict):
-                    address = str(item.get("address") or "").strip().upper()
-                    name = str(item.get("name") or "").strip()
-                    display_name = str(item.get("display_name") or "").strip()
-                    rssi = item.get("rssi")
-                else:
-                    address = str(getattr(item, "address", "") or "").strip().upper()
-                    name = str(getattr(item, "name", "") or "").strip()
-                    display_name = ""
-                    rssi = getattr(item, "rssi", None)
-
-                if not address and not name:
-                    continue
-
-                # 屏蔽无名称设备与纯地址广播名，避免前端看到无意义地址列表。
-                if not name:
-                    filtered_out += 1
-                    continue
-                if self._is_mac_address_text(name):
-                    filtered_out += 1
-                    continue
-
-                if not address:
-                    address = name
-                # UI 只展示设备名，不展示地址。
-                display_name = name
-                try:
-                    rssi = int(rssi) if rssi is not None else None
-                except (TypeError, ValueError):
-                    rssi = None
-
-                device_list.append(
-                    {
-                        "address": address,
-                        "name": name,
-                        "display_name": display_name,
-                        "rssi": rssi,
-                    }
-                )
-
+            worker = self.magos.BLE_worker
+            future = asyncio.run_coroutine_threadsafe(worker.scan(), worker.loop)
+            records = self._scan_records(future.result(timeout=8))
             self._ble_last_error = {}
-            return jsonify(device_list)
-
+            return jsonify(records)
         except TimeoutError:
             logging.getLogger(__name__).error("BLE scan timed out")
             return self._ble_error_response(
@@ -148,143 +167,62 @@ class BluetoothHandlers:
                 stage="scan",
             )
 
+    def _connection_request(self):
+        """Older clients send only the device name or address as plain text."""
+        payload = request.get_json(silent=True)
+        selected = request.data.decode("utf-8").strip() if request.data else ""
+        if not isinstance(payload, dict):
+            target = {"address": selected, "name": selected} if selected else {}
+            return "A", target, ""
+
+        slot = self._normalize_robot_slot(payload.get("slot") or "A", "")
+        target = {
+            "address": str(payload.get("address") or "").strip(),
+            "name": str(payload.get("name") or "").strip(),
+        }
+        return slot, target, str(payload.get("display_name") or "").strip()
+
     def BLE_Connect(self):
-        """BLE设备连接"""
+        """Bind one slot and keep the legacy string-list response for older clients."""
         print("DEBUG: BLE_Connect called (Sync mode)")
         try:
-            payload = request.get_json(silent=True)
-            selected_device = request.data.decode("utf-8").strip() if request.data else ""
-            target = {}
-            slot = "A"
-            if isinstance(payload, dict):
-                slot = self._normalize_robot_slot(payload.get("slot") or "A", "")
-                if not slot:
-                    return self._ble_error_response("invalid_slot", "Invalid robot slot", 400, stage="connect")
-                target = {
-                    "address": str(payload.get("address") or "").strip(),
-                    "name": str(payload.get("name") or "").strip(),
-                }
-            elif selected_device:
-                target = {"address": selected_device, "name": selected_device}
-
+            slot, target, display_name = self._connection_request()
+            if not slot:
+                return self._ble_error_response(
+                    "invalid_slot", "Invalid robot slot", 400, stage="connect"
+                )
             print(f"DEBUG: Connecting slot={slot} target={target}")
             if not target.get("address") and not target.get("name"):
                 print("错误：没有选中蓝牙设备")
                 return ["False"]
 
-            mag = self._magos_by_slot.get(slot)
-            worker = mag.BLE_worker if mag else None
+            robot = self._magos_by_slot.get(slot)
+            worker = robot.BLE_worker if robot else None
             if not worker or not worker.loop:
-                 print("ERROR: BLE_worker or loop not initialized")
-                 return self._ble_error_response(
-                     "ble_unavailable",
-                     "BLE system not ready",
-                     500,
-                     stage="connect",
-                 )
-
-            future = asyncio.run_coroutine_threadsafe(
-                worker.connect(target),
-                worker.loop
-            )
-
-            result = future.result(timeout=self.BLE_CONNECT_TIMEOUT_SEC)
-
-            if result == True:
-                print("连接成功")
-                self._ble_last_error = {}
-                dh = worker.ble_handle
-                addr = (
-                    str(getattr(dh, "device_address", "") or target.get("address") or "")
-                    .strip()
-                    .upper()
+                print("ERROR: BLE_worker or loop not initialized")
+                return self._ble_error_response(
+                    "ble_unavailable", "BLE system not ready", 500, stage="connect"
                 )
-                nm = str(
-                    getattr(dh, "device_name", "") or target.get("name") or ""
-                ).strip()
-                disp = nm or addr
-                if isinstance(payload, dict):
-                    d = str(payload.get("display_name") or "").strip()
-                    if d:
-                        disp = d
-                self.slot_bindings[slot] = {
-                    "address": addr,
-                    "name": nm,
-                    "display_name": disp,
-                }
-                try:
-                    if dh and hasattr(dh, "reset_battery_state"):
-                        dh.reset_battery_state()
-                except Exception as reset_exc:
-                    print(
-                        f"[Battery] Reset state failed after connect (slot={slot}): {reset_exc}"
-                    )
-                # 让 BLE 链路稳定（notify 订阅完成 + 下位机准备就绪），避免刚连上立即发指令丢帧。
-                try:
-                    time.sleep(0.3)
-                except Exception:
-                    pass
-                self._send_blockly_mode_after_connect(worker, slot)
-                try:
-                    # 连接成功后恢复 TTS 为协议默认 1.0x（rate=0），避免下位机保留上次关机前的倍速。
-                    speech_fut = worker.set_speech_rate(0)
-                    if speech_fut is not None:
-                        try:
-                            speech_fut.result(timeout=2)
-                        except Exception as speech_wait_exc:
-                            print(
-                                f"[Speech] Default 1x rate write wait failed (slot={slot}): {speech_wait_exc}"
-                            )
-                    print(f"[Speech] Default 1x rate applied after connect (slot={slot})")
-                except Exception as speech_exc:
-                    print(
-                        f"[Speech] Default 1x rate after connect failed (slot={slot}): {speech_exc}"
-                    )
-                # 给下位机留一帧间隙，避免与 music sync 帧背靠背粘连。
-                try:
-                    time.sleep(0.1)
-                except Exception:
-                    pass
-                try:
-                    # 连接成功后主动触发一次设备音乐清单同步，避免前端仅轮询本地清单导致“连上但看不到列表”。
-                    self._begin_music_sync_session(
-                        message="auto sync after connect",
-                        slot=slot,
-                    )
-                    worker.request_music_sync()
-                    print(f"[Music] Auto sync requested after connect (slot={slot})")
-                except Exception as sync_exc:
-                    print(f"[Music] Auto sync request failed after connect (slot={slot}): {sync_exc}")
-                try:
-                    time.sleep(0.1)
-                except Exception:
-                    pass
-                try:
-                    bat_fut = worker.set_battery_display_mode(True)
-                    if bat_fut is not None:
-                        try:
-                            bat_fut.result(timeout=2)
-                        except Exception as bat_wait_exc:
-                            print(
-                                f"[Battery] Enable display write wait failed (slot={slot}): {bat_wait_exc}"
-                            )
-                    try:
-                        worker.read_single(worker.DEV_BATTERY)
-                    except Exception as read_exc:
-                        print(
-                            f"[Battery] Post-connect read_single failed (slot={slot}): {read_exc}"
-                        )
-                    print(
-                        f"[Battery] Auto enable display after connect (slot={slot})"
-                    )
-                except Exception as bat_exc:
-                    print(
-                        f"[Battery] Auto enable display failed (slot={slot}): {bat_exc}"
-                    )
-                return ["True"]
-            print("连接失败")
-            return ["False"]
 
+            future = asyncio.run_coroutine_threadsafe(worker.connect(target), worker.loop)
+            connected = future.result(timeout=self.BLE_CONNECT_TIMEOUT_SEC)
+            # Accept True and numeric 1, but never a non-empty string such as "False".
+            if connected != 1:
+                print("连接失败")
+                return ["False"]
+
+            print("连接成功")
+            self._ble_last_error = {}
+            self.slot_bindings[slot] = ble_connection.device_binding(
+                worker.ble_handle, target, display_name
+            )
+            ble_connection.configure_after_connect(
+                worker,
+                slot,
+                enter_blockly=self._send_blockly_mode_after_connect,
+                begin_music_sync=self._begin_music_sync_session,
+            )
+            return ["True"]
         except TimeoutError:
             print("ERROR: BLE_Connect timed out")
             return self._ble_error_response(
@@ -316,8 +254,8 @@ class BluetoothHandlers:
             mag = self._magos_by_slot.get(slot)
             worker = mag.BLE_worker if mag else None
             if not worker or not worker.loop:
-                 print("ERROR: BLE_worker or loop not initialized")
-                 return jsonify({"error": "BLE system not ready"}), 500
+                print("ERROR: BLE_worker or loop not initialized")
+                return jsonify({"error": "BLE system not ready"}), 500
 
             future = asyncio.run_coroutine_threadsafe(
                 worker.disconnect(),
@@ -348,17 +286,16 @@ class BluetoothHandlers:
 
             new_name = str(data["new_name"]).strip()
             if not new_name:
-                 return jsonify({"status": "failed", "message": "New name cannot be empty"}), 400
+                return jsonify({"status": "failed", "message": "New name cannot be empty"}), 400
 
             if len(new_name.encode('utf-8')) > 20:
                 return jsonify({"status": "failed", "message": "Name too long (max 20 bytes)"}), 400
 
-            raw_slot = data.get("slot", None)
+            raw_slot = data.get("slot")
             if raw_slot is None:
                 raw_slot = data.get("Slot", data.get("slot_id"))
-            slot = str(raw_slot or "").strip().upper()
-            known_slots = self.ROBOT_SLOTS
-            if not slot or slot not in known_slots:
+            slot = self._normalize_robot_slot(raw_slot, "")
+            if not slot:
                 return jsonify({
                     "status": "failed",
                     "code": "invalid_slot",
@@ -385,11 +322,7 @@ class BluetoothHandlers:
                 }), 400
 
             if not worker.loop:
-                 return jsonify({
-                     "status": "failed",
-                     "slot": slot,
-                     "message": "BLE loop not ready",
-                 }), 500
+                return jsonify(status="failed", slot=slot, message="BLE loop not ready"), 500
 
             future = asyncio.run_coroutine_threadsafe(
                 worker.set_name(new_name),
@@ -411,7 +344,7 @@ class BluetoothHandlers:
             }), 500
 
         except TimeoutError:
-             return jsonify({"status": "failed", "message": "Rename operation timed out"}), 504
+            return jsonify({"status": "failed", "message": "Rename operation timed out"}), 504
         except Exception as e:
             print(f"Rename device failed: {e}")
             return jsonify({"status": "failed", "message": str(e)}), 500
@@ -435,11 +368,7 @@ class BluetoothHandlers:
                 "error": "",
             },
             "winrt": {},
-            "radio": {
-                "available": False,
-                "entries": [],
-                "error": "",
-            },
+            "radio": {},
             "scan_cache": {
                 "size": 0,
                 "preview": [],
@@ -476,37 +405,7 @@ class BluetoothHandlers:
         except Exception as e:
             diagnostics["scan_cache"]["error"] = str(e)
 
-        if platform.system().lower() == "windows":
-            try:
-                from winrt.windows.devices.radios import Radio
-
-                async def _load_radios():
-                    radios = await Radio.get_radios_async()
-                    items = []
-                    for radio in radios:
-                        items.append(
-                            {
-                                "name": str(getattr(radio, "name", "")),
-                                "kind": str(getattr(radio, "kind", "")),
-                                "state": str(getattr(radio, "state", "")),
-                            }
-                        )
-                    return items
-
-                try:
-                    entries = asyncio.run(_load_radios())
-                except RuntimeError:
-                    temp_loop = asyncio.new_event_loop()
-                    try:
-                        entries = temp_loop.run_until_complete(_load_radios())
-                    finally:
-                        temp_loop.close()
-
-                diagnostics["radio"]["available"] = True
-                diagnostics["radio"]["entries"] = entries
-            except Exception as e:
-                diagnostics["radio"]["error"] = str(e)
-
+        diagnostics["radio"] = _radio_diagnostics()
         return jsonify(diagnostics)
 
     def ble_debug_events(self):

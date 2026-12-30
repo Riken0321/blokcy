@@ -1,23 +1,32 @@
-[
+{
+  "_comment": "MagosAction V2 | UTF-8 | 0~5:右手、右臂、右肩、左手、左臂、左肩 | joint_angles:六个整数角度 -90~90°,0°为中位 | speed:10~1000 | emoji:0~7,null不改变 | 秒:先等start_delay_s,逐帧先表情再六轴,每帧等待0.3+gap_after_s,末帧含收尾",
+  "version": 2,
+  "name": "八段锦招式2_4",
+  "joint_angles_unit": "signed_degree",
+  "servo_ids": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "music": "",
+  "start_delay_s": 0,
+  "frame_buffer_s": 0.3,
+  "frames": [
     {
-        "action_name": "\u62db\u5f0f\u4e8c.4",
-        "duration": 1.0,
-        "image_path": "action_groups\\\u62db\u5f0f\u4e8c.4.png",
-        "joint_angles": [
-            587,
-            381,
-            531,
-            521,
-            594,
-            492,
-            518,
-            1000,
-            591,
-            591
-        ],
-        "switch_data": 1,
-        "sync": false,
-        "type": "motion",
-        "voice": ""
+      "joint_angles": [
+        -69,
+        -54,
+        -14,
+        -53,
+        -50,
+        -14
+      ],
+      "speed": 300,
+      "emoji": null,
+      "gap_after_s": 1.0
     }
-]
+  ]
+}

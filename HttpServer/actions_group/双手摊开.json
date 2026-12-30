@@ -1,27 +1,32 @@
 {
-  "start_delay": 0.0,
+  "_comment": "MagosAction V2 | UTF-8 | 0~5:右手、右臂、右肩、左手、左臂、左肩 | joint_angles:六个整数角度 -90~90°,0°为中位 | speed:10~1000 | emoji:0~7,null不改变 | 秒:先等start_delay_s,逐帧先表情再六轴,每帧等待0.3+gap_after_s,末帧含收尾【越界取最近端点 2 处】",
+  "version": 2,
+  "name": "双手摊开",
+  "joint_angles_unit": "signed_degree",
+  "servo_ids": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "music": "",
+  "start_delay_s": 0.0,
+  "frame_buffer_s": 0.3,
   "frames": [
     {
-      "action_name": "双手摊开",
-      "duration": 1.0,
-      "speed": 300,
       "joint_angles": [
-        510,
-        530,
-        90,
-        540,
-        480,
-        970,
-        720,
-        420,
-        510,
-        500
+        -42,
+        -1,
+        -90,
+        -47,
+        -10,
+        -90
       ],
-      "switch_data": 1,
-      "sync": false,
-      "type": "motion",
-      "voice": "",
-      "emoji": 3
+      "speed": 300,
+      "emoji": 3,
+      "gap_after_s": 1.0
     }
   ]
 }

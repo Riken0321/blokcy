@@ -5,7 +5,7 @@
   <head>
     <meta charset="utf-8" />
     <title>Shoulder Rehab (Web) — v5.3</title>
-    <script src="static/magos-client-presence.js"></script>
+    {% if not mobile_camera %}<script src="/static/magos-client-presence.js"></script>{% endif %}
     <meta content="width=device-width,initial-scale=1" name="viewport" />
     <style>
     :root {
@@ -81,6 +81,23 @@
       left: 0;
       top: 0
     }
+
+    #poseHint {
+      position: absolute;
+      bottom: 10px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: max-content;
+      max-width: 90%;
+      padding: 6px 12px;
+      background: #101114d9;
+      color: white;
+      text-align: center;
+      border-radius: 8px;
+      pointer-events: none;
+      animation: showPoseHint .15s .4s backwards;
+    }
+    @keyframes showPoseHint { from { opacity: 0; } }
 
     .row {
       display: flex;
@@ -251,6 +268,27 @@
       }
     }
 
+    #btnCam, #btnRemoteIpad {
+      background: #2fd37a;
+      color: #072313;
+      border-color: transparent;
+      font-weight: 650;
+      cursor: pointer;
+    }
+    button:disabled { opacity: .62; }
+    @media (max-width: 900px) {
+      main, .vizSplit { grid-template-columns: minmax(0, 1fr); }
+      .chartBox, .panel, .grid2 > * { min-width: 0; }
+      .toolbar { position: static; padding: 0 0 10px; }
+    }
+    @media (max-width: 550px) {
+      main { padding: 8px; }
+      .panel { padding: 8px; }
+      .grid2 { grid-template-columns: 1fr; }
+      .kv { grid-template-columns: 105px minmax(0, 1fr); }
+      header .tag, #modelText { display: none; }
+    }
+
     /* 居中弹窗样式 */
     .modal {
       position: fixed;
@@ -297,10 +335,14 @@
 
     /* 图表固定 16:9 比例 */
     .chartBox {
+      position: relative;
+      width: 100%;
+      min-width: 0;
       aspect-ratio: 16 / 9;
-      min-height: 240px;
+      min-height: min(240px, 44vw);
     }
 
+    .camBox video, .camBox canvas, .chartBox canvas { min-height: 0; }
     .chartBox canvas {
       width: 100%;
       height: 100% !important;
@@ -336,10 +378,12 @@
           <option value="en">English</option>
           <option value="ja">日本語</option>
         </select>
-        <button id="btnRemoteIpad" type="button">iPad 远程</button>
+        {% if not mobile_camera %}
+        <button id="btnRemoteIpad" type="button">手机 / iPad 扫码</button>
         <a href="{{request.host_url}}" id="backToBlocklyLink">
           <button class="back-button">返回Blockly编程</button>
         </a>
+        {% endif %}
         <!-- <a href="{{request.host_url}}/to_data">
         <button class="back-button">数据管理中心</button>
       </a> -->
@@ -367,6 +411,7 @@
           <div class="stack camBox">
             <video autoplay id="video" muted playsinline></video>
             <canvas id="overlay"></canvas>
+            <span id="poseHint" data-i18n="poseHint" hidden>请让脸和双肩入镜</span>
           </div>
           <!-- 右：曲线 -->
           <div class="chartBox">
@@ -517,213 +562,144 @@
         <div style="margin-top:10px;color:#9aa0a6">提示：参数调整后立即生效</div>
       </aside>
     </main>
-    <div class="modal" id="remoteModal" style="display:none">
+    {% if not mobile_camera %}
+    <div class="modal" id="remoteModal" style="display:none" role="dialog" aria-modal="true" aria-labelledby="remoteTitle">
       <div class="card remote-card">
-        <h3 id="remoteTitle">iPad 远程</h3>
-        <div id="remoteStatus" class="remote-status"></div>
-        <div id="remoteInfo" style="display:none">
-          <ol class="remote-steps">
-            <li><span id="remoteStep1"></span>
-              <div class="remote-value"><a id="remoteUrl" target="_blank" rel="noopener"></a></div>
-            </li>
-            <li><span id="remoteStep2"></span>
-              <div class="remote-value" id="remotePassword"></div>
-            </li>
-          </ol>
-          <div id="remoteQr" class="remote-qr"></div>
+        <h3 id="remoteTitle"></h3>
+        <div id="remoteStatus" role="status"></div>
+        <div id="remoteInfo" hidden>
+          <div id="remoteStep1"></div>
+          <select id="remoteInterface" hidden></select>
+          <div id="remoteQr"></div>
+          <a id="remoteUrl" target="_blank" rel="noopener"></a>
+          <div id="remoteStep2"></div>
           <small id="remoteWarn"></small>
         </div>
         <div class="remote-actions">
-          <button id="btnRemoteStop" type="button" style="display:none">关闭远程</button>
-          <button id="btnRemoteClose" type="button">关闭窗口</button>
+          <button id="btnRemoteStop" type="button" hidden></button>
+          <button id="btnRemoteClose" type="button"></button>
         </div>
       </div>
     </div>
     <style>
-    .remote-card { width: 420px; }
-    .remote-card h3 { margin: 0 0 12px; }
-    .remote-status { color: var(--muted); margin-bottom: 8px; }
-    .remote-status.error { color: var(--bad); }
-    .remote-steps { padding-left: 20px; margin: 0 0 12px; }
-    .remote-steps li { margin-bottom: 10px; }
-    .remote-value { margin-top: 4px; font-size: 18px; font-weight: 600; word-break: break-all; user-select: all; }
-    .remote-value a { color: var(--ok); }
-    .remote-qr { display: flex; justify-content: center; background: #fff; border-radius: 8px; padding: 10px; margin-bottom: 10px; }
-    .remote-qr:empty { display: none; }
-    .remote-actions { display: flex; justify-content: flex-end; margin-top: 12px; }
+      .remote-card { width: 414px; max-height: 96dvh; overflow-y: auto; line-height: 1.5; }
+      .remote-card h3 { margin: 0 0 10px; }
+      #remoteStatus { color: var(--warn); }
+      #remoteInterface { margin-top: 10px; max-width: 100%; }
+      #remoteUrl { display: block; text-align: center; color: var(--ok); overflow-wrap: anywhere; margin-bottom: 14px; }
+      #remoteQr { text-align: center; margin: 14px 0 4px; }
+      #remoteQr img { max-width: 100%; height: auto; border-radius: 10px; }
+      #remoteWarn { display: block; margin-top: 8px; }
+      .remote-actions { display: flex; justify-content: flex-end; margin-top: 16px; }
+      .remote-actions button { cursor: pointer; }
     </style>
-    <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+    <script src="/static/rehab/qrcode.js"></script>
     <script>
     (function () {
-      const viaTunnel = /(^|\.)loca\.lt$/i.test(location.hostname);
-      const btnOpen = document.getElementById('btnRemoteIpad');
-      if (viaTunnel) {
-        btnOpen.style.display = 'none';
-        const back = document.getElementById('backToBlocklyLink');
-        if (back) back.style.display = 'none';
-        return;
-      }
-
       const texts = {
         zh: {
-          button: 'iPad 远程', title: 'iPad 远程打开火柴人',
-          starting: '正在开启远程…', stopped: '远程已关闭。',
-          step1: '在 iPad 的 Chrome 打开这个网址（或扫下方二维码）：',
-          step2: '网页要求输入密码时，填这串数字：',
-          noPassword: '（没取到，请在电脑浏览器打开 https://loca.lt/mytunnelpassword 查看）',
-          warn: '拿到网址的人都能打开火柴人页面；用完请点「关闭远程」。',
-          stop: '关闭远程', close: '关闭窗口',
-          unreachable: '连不上远程服务（localtunnel），请检查电脑网络后再试。',
-          failed: '开启失败：'
+          button: '手机 / iPad 扫码', title: '在手机或 iPad 上打开',
+          step1: '连接与电脑相同的局域网，用系统相机扫码。',
+          step2: '在 Safari 或 Chrome 中点「开启摄像头」，允许访问相机。举起手臂即可查看角度。',
+          warn: '首次可能提示证书未受信任。请核对地址与上方一致。使用期间保持电脑端 Magos 运行。',
+          starting: '正在生成二维码…', stopped: '已停止分享。', stop: '停止分享', close: '关闭窗口',
+          network: '电脑网卡', noLan: '未找到局域网地址。请先连接 Wi-Fi 或网线，再重新扫码。',
+          failed: '无法分享。请检查电脑的网络连接，关闭窗口后重试。'
         },
         yue: {
-          button: 'iPad 遙距', title: 'iPad 遙距打開火柴人',
-          starting: '正在開啟遙距…', stopped: '遙距已關閉。',
-          step1: '喺 iPad 嘅 Chrome 打開呢個網址（或掃下面二維碼）：',
-          step2: '網頁要求輸入密碼時，填呢串數字：',
-          noPassword: '（攞唔到，請喺電腦瀏覽器打開 https://loca.lt/mytunnelpassword 查看）',
-          warn: '攞到網址嘅人都可以打開火柴人頁面；用完請撳「關閉遙距」。',
-          stop: '關閉遙距', close: '關閉視窗',
-          unreachable: '連唔到遙距服務（localtunnel），請檢查電腦網絡後再試。',
-          failed: '開啟失敗：'
+          button: '手機 / iPad 掃碼', title: '用手機或 iPad 開啟',
+          step1: '連上與電腦相同的區域網絡，用系統相機掃碼。',
+          step2: '在 Safari 或 Chrome 點「開啟相機」，允許使用相機。舉起手臂即可查看角度。',
+          warn: '首次可能提示憑證不受信任。請核對網址與上方一致。使用時請保持電腦上的 Magos 運行。',
+          starting: '正在產生二維碼…', stopped: '已停止分享。', stop: '停止分享', close: '關閉視窗',
+          network: '電腦網絡介面', noLan: '找不到區域網絡地址。請先連接 Wi-Fi 或網絡線，再重新掃碼。',
+          failed: '無法分享。請檢查電腦的網絡連線，關閉視窗後重試。'
         },
         en: {
-          button: 'iPad Remote', title: 'Open Stick Figure on iPad',
-          starting: 'Starting remote access…', stopped: 'Remote access closed.',
-          step1: 'Open this URL in Chrome on the iPad (or scan the QR code):',
-          step2: 'When the page asks for a password, enter:',
-          noPassword: '(Not available — open https://loca.lt/mytunnelpassword on this computer)',
-          warn: 'Anyone with this URL can open the stick figure page. Click "Stop Remote" when done.',
-          stop: 'Stop Remote', close: 'Close',
-          unreachable: 'Cannot reach the remote service (localtunnel). Check the network and try again.',
-          failed: 'Failed to start: '
+          button: 'Phone / iPad QR', title: 'Open on a phone or iPad',
+          step1: 'Join the same local network as this computer. Scan with the Camera app.',
+          step2: 'In Safari or Chrome, tap “Turn On Camera” and allow camera access. Raise your arms to see the angles.',
+          warn: 'You may see a certificate warning on the first visit. Check that the address matches the one above. Keep Magos running on this computer.',
+          starting: 'Creating QR code…', stopped: 'Sharing stopped.', stop: 'Stop sharing', close: 'Close',
+          network: 'Network adapter', noLan: 'No local network found. Connect to Wi-Fi or Ethernet and try again.',
+          failed: 'Unable to share. Check the network, close this window and try again.'
         },
         ja: {
-          button: 'iPad リモート', title: 'iPad で棒人間を開く',
-          starting: 'リモートを開始しています…', stopped: 'リモートを終了しました。',
-          step1: 'iPad の Chrome でこの URL を開いてください（または QR コードを読み取り）：',
-          step2: 'パスワードを求められたら、この数字を入力：',
-          noPassword: '（取得できません。このPCで https://loca.lt/mytunnelpassword を開いてください）',
-          warn: 'URL を知っている人は誰でも棒人間ページを開けます。使用後は「リモート終了」を押してください。',
-          stop: 'リモート終了', close: '閉じる',
-          unreachable: 'リモートサービス（localtunnel）に接続できません。ネットワークを確認してください。',
-          failed: '開始に失敗しました：'
+          button: 'スマホ / iPad 用 QR', title: 'スマホまたは iPad で開く',
+          step1: 'パソコンと同じネットワークに接続し、カメラで QR コードを読み取ります。',
+          step2: 'Safari または Chrome でカメラをオンにし、使用を許可します。腕を上げると角度が表示されます。',
+          warn: '初回は証明書の警告が出ることがあります。上記のアドレスと一致することを確認してください。パソコンの Magos は開いたままにします。',
+          starting: 'QR コードを作成中…', stopped: '共有を停止しました。', stop: '共有停止', close: '閉じる',
+          network: 'ネットワーク', noLan: 'Wi-Fi または有線 LAN に接続して再度お試しください。',
+          failed: '共有できません。接続を確認し、ウィンドウを閉じてやり直してください。'
         }
       };
-
-      const modal = document.getElementById('remoteModal');
-      const statusEl = document.getElementById('remoteStatus');
-      const infoEl = document.getElementById('remoteInfo');
-      const urlEl = document.getElementById('remoteUrl');
-      const pwEl = document.getElementById('remotePassword');
-      const qrEl = document.getElementById('remoteQr');
-      const btnStop = document.getElementById('btnRemoteStop');
-      const btnClose = document.getElementById('btnRemoteClose');
-      const langSelect = document.getElementById('languageSelect');
-      let lastInfo = null;
-      let lastStatus = null;
-
-      const t = () => texts[langSelect && langSelect.value] || texts.zh;
-
-      function setStatus(key, extra, isError) {
-        lastStatus = key ? { key, extra: extra || '', isError: !!isError } : null;
-        statusEl.textContent = key ? (t()[key] || key) + (extra || '') : '';
-        statusEl.classList.toggle('error', !!isError);
+      const el = id => document.getElementById(id);
+      const modal = el('remoteModal'), info = el('remoteInfo'), link = el('remoteUrl');
+      const open = el('btnRemoteIpad'), stop = el('btnRemoteStop'), close = el('btnRemoteClose');
+      const networks = el('remoteInterface'), language = el('languageSelect');
+      let status = '';
+      function translate() {
+        const t = texts[language.value] || texts.zh;
+        open.textContent = t.button;
+        el('remoteTitle').textContent = t.title;
+        el('remoteStep1').textContent = t.step1;
+        el('remoteStep2').textContent = t.step2;
+        el('remoteWarn').textContent = t.warn;
+        el('remoteStatus').textContent = t[status] || '';
+        networks.setAttribute('aria-label', t.network);
+        stop.textContent = t.stop;
+        close.textContent = t.close;
       }
-
-      function showInfo(info) {
-        lastInfo = info;
-        infoEl.style.display = info ? '' : 'none';
-        btnStop.style.display = info ? '' : 'none';
-        qrEl.innerHTML = '';
-        if (!info) return;
-        const pageUrl = info.url.replace(/\/+$/, '') + '/to_habcam';
-        urlEl.textContent = pageUrl;
-        urlEl.href = pageUrl;
-        pwEl.textContent = info.password || t().noPassword;
-        if (typeof qrcode === 'function') {
-          const qr = qrcode(0, 'M');
-          qr.addData(pageUrl);
-          qr.make();
-          qrEl.innerHTML = qr.createImgTag(5, 0);
-        }
-      }
-
-      function applyTexts() {
-        const x = t();
-        btnOpen.textContent = x.button;
-        document.getElementById('remoteTitle').textContent = x.title;
-        document.getElementById('remoteStep1').textContent = x.step1;
-        document.getElementById('remoteStep2').textContent = x.step2;
-        document.getElementById('remoteWarn').textContent = x.warn;
-        btnStop.textContent = x.stop;
-        btnClose.textContent = x.close;
-        if (lastInfo && !lastInfo.password) pwEl.textContent = x.noPassword;
-        if (lastStatus) setStatus(lastStatus.key, lastStatus.extra, lastStatus.isError);
-      }
-
-      async function callApi(method, path) {
-        const resp = await fetch(path, { method });
-        let data = {};
-        try { data = await resp.json(); } catch (e) { }
-        return { ok: resp.ok, data };
-      }
-
-      btnOpen.addEventListener('click', async function () {
-        modal.style.display = 'flex';
-        applyTexts();
-        btnOpen.disabled = true;
+      async function share(address, stopping = false) {
+        open.disabled = networks.disabled = stop.disabled = true;
+        info.hidden = true;
+        status = stopping ? '' : 'starting';
+        translate();
         try {
-          const cur = await callApi('GET', '/api/tunnel/status');
-          if (cur.ok && cur.data.running) {
-            setStatus(null);
-            showInfo(cur.data);
+          const resp = await fetch('/api/rehab/lan', stopping ? { method: 'DELETE' } : {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({address})
+          });
+          const data = await resp.json();
+          if (!resp.ok) {
+            status = data.code === 'no_lan' ? 'noLan' : 'failed';
             return;
           }
-          showInfo(null);
-          setStatus('starting');
-          const res = await callApi('POST', '/api/tunnel/start');
-          if (res.ok && res.data.url) {
-            setStatus(null);
-            showInfo(res.data);
-          } else if (res.data.code === 'tunnel_unreachable') {
-            setStatus('unreachable', '', true);
-          } else {
-            setStatus('failed', res.data.message || res.data.code || 'HTTP error', true);
+          if (stopping) {
+            status = 'stopped';
+            stop.hidden = true;
+            return;
           }
-        } catch (e) {
-          setStatus('failed', String(e), true);
+          status = '';
+          stop.hidden = false;
+          networks.replaceChildren(...data.interfaces.map(n => new Option(n.name + ' · ' + n.address, n.address)));
+          networks.value = data.address;
+          networks.hidden = data.interfaces.length < 2;
+          link.textContent = link.href = data.url;
+          const qr = qrcode(0, 'M');
+          qr.addData(data.url);
+          qr.make();
+          el('remoteQr').innerHTML = qr.createImgTag(6, 24);
+          info.hidden = false;
+        } catch (error) {
+          status = 'failed';
         } finally {
-          btnOpen.disabled = false;
+          translate();
+          open.disabled = networks.disabled = stop.disabled = false;
         }
-      });
-
-      btnStop.addEventListener('click', async function () {
-        btnStop.disabled = true;
-        try {
-          await callApi('POST', '/api/tunnel/stop');
-          showInfo(null);
-          setStatus('stopped');
-        } catch (e) {
-          setStatus('failed', String(e), true);
-        } finally {
-          btnStop.disabled = false;
-        }
-      });
-
-      btnClose.addEventListener('click', function () { modal.style.display = 'none'; });
-      if (langSelect) langSelect.addEventListener('change', applyTexts);
-      window.addEventListener('DOMContentLoaded', applyTexts);
-      applyTexts();
+      }
+      open.onclick = () => { modal.style.display = 'flex'; share(); };
+      networks.onchange = () => share(networks.value);
+      stop.onclick = () => share(undefined, true);
+      close.onclick = () => { modal.style.display = 'none'; };
+      language.addEventListener('change', translate);
+      window.addEventListener('DOMContentLoaded', translate);
+      translate();
     })();
     </script>
-    <!-- ======= 依赖库 ======= -->
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1"></script>
-    <script src="https://unpkg.com/xlsx/dist/xlsx.full.min.js"></script>
-    <script
-      src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
-    <script
-      src="https://cdn.jsdelivr.net/npm/exceljs/dist/exceljs.min.js"></script>
+    {% endif %}
+    <script src="/static/rehab/chart.umd.js"></script>
+    <script defer src="/static/rehab/exceljs.min.js"></script>
     <!-- app -->
     <script type="module">
     // 获取当前语言环境
@@ -767,6 +743,7 @@
         voiceButtonLabel: "Enable Voice",
         voiceButtonLabelOff: "Disable Voice",
         camButtonLabel: "Turn On Camera",
+        poseHint: "Keep your face and both shoulders in view",
         camButtonLabelOff: "Turn Off Camera",
         leftLabel: "Left",
         rightLabel: "Right",
@@ -878,6 +855,7 @@
         voiceButtonLabel: "開啟語音",
         voiceButtonLabelOff: "關閉語音",
         camButtonLabel: "開啟相機",
+        poseHint: "請讓臉和雙肩入鏡",
         camButtonLabelOff: "關閉相機",
         leftLabel: "左",
         rightLabel: "右",
@@ -990,6 +968,7 @@
         voiceButtonLabel: "开启语音",
         voiceButtonLabelOff: "关闭语音",
         camButtonLabel: "开启摄像头",
+        poseHint: "请让脸和双肩入镜",
         camButtonLabelOff: "关闭摄像头",
         leftLabel: "LEFT",
         rightLabel: "RIGHT",
@@ -1100,6 +1079,7 @@
         voiceButtonLabel: "音声有効化",
         voiceButtonLabelOff: "音声無効化",
         camButtonLabel: "カメラをオンにする",
+        poseHint: "顔と両肩が映るようにしてください",
         camButtonLabelOff: "カメラをオフにする",
         leftLabel: "左",
         rightLabel: "右",
@@ -1202,7 +1182,7 @@
       changeLanguage(currentLang);
     });
 
-    import { FilesetResolver, PoseLandmarker, DrawingUtils } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.11";
+    import { FilesetResolver, FaceDetector, PoseLandmarker, DrawingUtils } from "/static/rehab/vision_bundle.mjs";
 
     // 语言切换函数
     function changeLanguage(lang) {
@@ -1296,7 +1276,7 @@
       }
 
       // 更新小提示文本
-      updateText(el('loadingModel'), 'loadingModel');
+      updateText(el('loader'), 'loadingModel');
       updateText(el('needContinuousReminder'), 'needContinuousReminder');
       updateText(el('movement4Use'), 'movement4Use');
       updateText(el('angleGuide'), 'angleGuide');
@@ -1391,10 +1371,11 @@
     }
 
 
-    const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task";
+    const MODEL_URL = "/static/rehab/pose_landmarker_full.task";
     const video = document.getElementById("video");
     const canvas = document.getElementById("overlay");
     const ctx = canvas.getContext("2d");
+    const poseHint = document.getElementById("poseHint");
     const sideSel = document.getElementById("sideMode");
     const moveSel = document.getElementById("movement");
     const alphaSlider = document.getElementById("alpha");
@@ -2321,31 +2302,38 @@
     let mirrorOn = false; btnMirror.addEventListener("click", () => { mirrorOn = !mirrorOn; btnMirror.textContent = mirrorOn ? "取消镜像" : "镜像预览"; mirror = mirrorOn; });
 
     // 摄像头开/关（默认关闭）
-    let stream = null, landmarker = null, fileset = null;
+    let stream = null, landmarker = null, faceDetector = null, modelPromise = null;
     let videoReady = false;
     let camOn = false;
+    function stopCamera() {
+      camOn = videoReady = false;
+      clearTracking();
+      poseHint.hidden = true;
+      if (stream) stream.getTracks().forEach(track => track.stop());
+      stream = video.srcObject = null;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      btnCam.textContent = translations[currentLang].camButtonLabel;
+    }
     btnCam.addEventListener("click", async () => {
-      if (camOn) {
-        camOn = false; btnCam.textContent = translations[currentLang].camButtonLabel || "开启摄像头";
-        videoReady = false;
-        if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
-        video.srcObject = null; ctx.clearRect(0, 0, canvas.width, canvas.height);
-      } else {
-        btnCam.textContent = translations[currentLang].camButtonLabelOff || "关闭摄像头";
-        try {
-          await startCamera();
-          camOn = true;
-          resetModeState();
-          loop();
-        } catch (error) {
-          camOn = false;
-          btnCam.textContent = translations[currentLang]?.camButtonLabel || "开启摄像头";
-          const t = translations[currentLang];
-          const errorMsg = t?.cameraError || "无法开启摄像头：";
-          const permissionMsg = t?.cameraPermission || "请在浏览器地址栏的站点设置里允许摄像头，然后再次点击'开启摄像头'。";
-          const errorName = (error && error.name) ? error.name : String(error || '未知错误');
-          alert(`${errorMsg}${errorName}\n\n${permissionMsg}`);
-        }
+      if (camOn) { stopCamera(); return; }
+      const t = translations[currentLang];
+      if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+        alert(t.noCameraApi);
+        return;
+      }
+      btnCam.disabled = true;
+      try {
+        await startCamera();
+        camOn = true;
+        btnCam.textContent = t.camButtonLabelOff;
+        resetModeState();
+        loop();
+      } catch (error) {
+        stopCamera();
+        const permission = error.name === "NotAllowedError" ? "\n\n" + t.cameraPermission : "";
+        alert(t.cameraError + error.name + permission);
+      } finally {
+        btnCam.disabled = false;
       }
     });
 
@@ -2365,13 +2353,8 @@
       canvas.height = video.videoHeight || 720;
       videoReady = true;
 
-      if (!fileset) fileset = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.11/wasm");
-      if (!landmarker) {
-        landmarker = await PoseLandmarker.createFromOptions(fileset, {
-          baseOptions: { modelAssetPath: MODEL_URL, delegate: "GPU" },
-          runningMode: "VIDEO", numPoses: 1, minPoseDetectionConfidence: 0.75, minPosePresenceConfidence: 0.75, minTrackingConfidence: 0.75
-        });
-      }
+      document.querySelector('.camBox').style.aspectRatio = canvas.width + ' / ' + canvas.height;
+      await loadPoseModel();
     }
 
     // ===== 语音（可选） =====
@@ -2694,40 +2677,98 @@
     });
 
     // ===== 预加载 Mediapipe 模型 & WASM =====
-    async function prewarmModel() {
+    function loadPoseModel() {
+      if (modelPromise) return modelPromise;
       const loader = document.getElementById('loader');
-      try {
-        loader.style.display = 'block';
-        if (!fileset) {
-          fileset = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.11/wasm");
-        }
-        try { await fetch(MODEL_URL, { cache: 'force-cache', mode: 'cors' }); } catch (e) { }
-        if (!landmarker) {
-          try {
-            landmarker = await PoseLandmarker.createFromOptions(fileset, {
-              baseOptions: { modelAssetPath: MODEL_URL, delegate: "GPU" },
-              runningMode: "VIDEO", numPoses: 1,
-              minPoseDetectionConfidence: 0.75, minPosePresenceConfidence: 0.75, minTrackingConfidence: 0.75
-            });
-          } catch (e) { }
-        }
-      } finally {
-        loader.style.display = 'none';
-      }
+      loader.style.display = 'block';
+      modelPromise = (async () => {
+        const fileset = await FilesetResolver.forVisionTasks("/static/rehab");
+        const create = delegate => PoseLandmarker.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: MODEL_URL, delegate },
+          runningMode: "VIDEO", numPoses: 1, minPoseDetectionConfidence: 0.75,
+          minPosePresenceConfidence: 0.75, minTrackingConfidence: 0.75
+        });
+        landmarker = await create("GPU").catch(() => create("CPU"));
+        faceDetector = await FaceDetector.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: "/static/rehab/blaze_face_short_range.tflite" },
+          runningMode: "IMAGE", minDetectionConfidence: 0.60
+        });
+      })().catch(error => {
+        landmarker?.close();
+        landmarker = null;
+        modelPromise = null;
+        throw error;
+      }).finally(() => { loader.style.display = 'none'; });
+      return modelPromise;
     }
-    prewarmModel();
+    loadPoseModel().catch(error => console.warn("Pose model preload failed", error));
+
+    // 人离开后，姿态跟踪器仍可能在手掌上给出高置信度的骨架。
+    // 每帧独立核对头部区域，按鼻尖到肩部中点的距离裁剪，兼顾远处的全身和近景上半身。
+    const head = document.createElement("canvas");
+    head.width = head.height = 224;
+    const headCtx = head.getContext("2d");
+    function hasVisiblePerson(points) {
+      const nose = points[IDX.NOSE], left = points[IDX.LSH], right = points[IDX.RSH];
+      if (![nose, left, right].every(p => pointInFrame2D(p, 0) && p.visibility >= VIS_TH)) return false;
+      const midY = (left.y + right.y) / 2;
+      if (nose.y >= midY) return false;
+
+      const w = video.videoWidth, h = video.videoHeight;
+      const size = 3.2 * Math.hypot((nose.x - (left.x + right.x) / 2) * w, (nose.y - midY) * h);
+      headCtx.clearRect(0, 0, head.width, head.height);
+      headCtx.drawImage(video, nose.x * w - size / 2, nose.y * h - size / 2, size, size,
+                        0, 0, head.width, head.height);
+      // 检出的脸须与骨架鼻尖（裁剪中心）重合，避免旁人的脸触发。
+      return faceDetector.detect(head).detections.some(({ boundingBox: box }) =>
+        Math.abs(box.originX + box.width / 2 - head.width / 2) <= box.width * 0.65 &&
+        Math.abs(box.originY + box.height / 2 - head.height / 2) <= box.height * 0.65);
+    }
+
+    let tracking = false;
+    function clearTracking() {
+      if (!tracking) return;
+      tracking = false;
+      emaPts = null;
+      candL = candR = tStartL = tStartR = null;
+      for (const max of Object.values(rotMax)) max.tStart = null;
+      stepState = { LEFT: 'idle', RIGHT: 'idle' };
+      // 仅撤销未完成的保持计时。已经计数的动作仍须回落后才可再次计数。
+      for (const side of Object.values(repState)) {
+        for (const rep of Object.values(side)) {
+          if (rep.s === 'armed') { rep.s = 'below'; rep.t = 0; }
+        }
+      }
+      genericRedState.zone = colorAnnounceState.zone = null;
+      for (const state of Object.values(sideState)) {
+        state.zone = null;
+        state.greenAt = 0;
+        state.praised = false;
+      }
+      angL_el.textContent = angR_el.textContent = "--.-°";
+      dirLTag.textContent = dirRTag.textContent = "";
+      const empty = sideProgress(NaN, 0);
+      paintBar(barL, progL, empty);
+      paintBar(barR, progR, empty);
+      gapL.textContent = gapR.textContent = moveSel.value === "stepping" ? "" : empty.text;
+    }
 
     // 主循环
     const drawUtil = new DrawingUtils(ctx);
     let lastTs = -1;
     function loop() {
-      if (!camOn) { requestAnimationFrame(loop); return; }
+      if (!camOn) return;
 
       const ts = performance.now(), tRel = (ts - t0) / 1000;
 
       let res = null;
       if (videoReady && video.videoWidth > 0 && video.videoHeight > 0) {
-        try { res = landmarker?.detectForVideo(video, ts); } catch (e) { }
+        try {
+          const candidate = landmarker.detectForVideo(video, ts);
+          if (candidate.landmarks[0] && candidate.worldLandmarks[0] && hasVisiblePerson(candidate.landmarks[0])) {
+            res = candidate;
+          }
+        } catch (error) { console.warn("Camera detection failed", error); }
       }
 
       ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -2735,12 +2776,11 @@
 
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
-      if (res?.landmarks?.[0]) {
+      poseHint.hidden = !!res;
+      if (res) {
+        tracking = true;
         drawUtil.drawLandmarks(res.landmarks[0], { radius: 2 });
         drawUtil.drawConnectors(res.landmarks[0], PoseLandmarker.POSE_CONNECTIONS);
-      }
-
-      if (res?.worldLandmarks?.[0]) {
         let bf = alignToBodyFrame(res.worldLandmarks[0]);
         bf = emaUpdate(bf);
 
@@ -3000,6 +3040,8 @@
             ]);
           }
         }
+      } else {
+        clearTracking();
       }
 
       if (mirror) { ctx.restore(); }

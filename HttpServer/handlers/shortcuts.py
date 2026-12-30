@@ -16,6 +16,18 @@ from HttpServer.mylib.ShortcutActions import (
 )
 
 
+# The first matching action determines the preview label for that line.
+_ACTION_PATTERNS = (
+    (r"""magos\.animations_start\(["'](.+?)["']\)""", "motion", "动作组: {}"),
+    (r"""magos\.play_audio\(["'](.+?)["']\)""", "audio", "语音: {}"),
+    (r"""magos\.play_background_audio\(["'](.+?)["']\)""", "music", "背景音乐: {}"),
+    (r"magos\.stop_background_audio\(", "music", "停止背景音乐"),
+    (r"magos\.change_emoji\((.+?)\)", "emoji", "表情: {}"),
+    (r"magos\.magos_time\((.+?)\)", "wait", "暂停: {}s"),
+    (r"""shortcut_action_start\(["'](.+?)["']\)""", "shortcut_ref", "快捷键动作: {}"),
+)
+
+
 class ShortcutHandlers:
     """Resolve shortcut bindings and dispatch confirmed actions to the task runner."""
 
@@ -50,6 +62,15 @@ class ShortcutHandlers:
             "store_path": store_path,
         }
 
+    def _shortcut_bindings(self) -> list[str]:
+        bindings = []
+        for item in self.shortcut_repo.list_items():
+            binding = item.key_binding if isinstance(item.key_binding, dict) else {}
+            normalized = str(binding.get("normalized") or "").strip().lower()
+            if normalized:
+                bindings.append(normalized)
+        return bindings
+
     def _start_shortcut_listener(self):
         if not getattr(self, "shortcut_repo", None):
             return
@@ -59,13 +80,7 @@ class ShortcutHandlers:
             except Exception:
                 pass
 
-        bindings = []
-        for item in self.shortcut_repo.list_items():
-            kb = item.key_binding if isinstance(item.key_binding, dict) else {}
-            normalized = str(kb.get("normalized") or "").strip().lower()
-            if normalized:
-                bindings.append(normalized)
-
+        bindings = self._shortcut_bindings()
         self.shortcut_listener = GlobalShortcutListener(
             on_trigger=self._on_shortcut_binding_trigger
         )
@@ -88,13 +103,7 @@ class ShortcutHandlers:
             return
         if not getattr(self, "shortcut_repo", None):
             return
-        bindings = []
-        for item in self.shortcut_repo.list_items():
-            kb = item.key_binding if isinstance(item.key_binding, dict) else {}
-            normalized = str(kb.get("normalized") or "").strip().lower()
-            if normalized:
-                bindings.append(normalized)
-        self.shortcut_listener.update_bindings(bindings)
+        self.shortcut_listener.update_bindings(self._shortcut_bindings())
 
     def _emit_shortcut_event(self, payload: dict):
         with self._shortcut_stream_changed:
@@ -117,12 +126,8 @@ class ShortcutHandlers:
             self._shortcut_pending_events.pop(event_id, None)
 
     def _build_shortcut_slot_mapping(self, source_slots, target_slots):
-        src = [self._normalize_robot_slot(s, "") for s in (source_slots or [])]
-        src = [s for s in src if s]
-        tgt = [self._normalize_robot_slot(s, "") for s in (target_slots or [])]
-        tgt = [t for t in tgt if t]
-        src = list(dict.fromkeys(src))
-        tgt = list(dict.fromkeys(tgt))
+        src = self._unique_robot_slots(source_slots or [])
+        tgt = self._unique_robot_slots(target_slots or [])
         if not src or not tgt:
             return {}, None
         if len(src) != len(tgt):
@@ -130,21 +135,13 @@ class ShortcutHandlers:
                 f"Slot count mismatch: script uses {len(src)} slot(s), "
                 f"but {len(tgt)} target slot(s) selected"
             )
-        slot_map = {}
-        for idx, src_slot in enumerate(src):
-            slot_map[src_slot] = tgt[idx]
-        return slot_map, None
+        return dict(zip(src, tgt)), None
 
     def _build_shortcut_fanout_execution_code(
         self, execution_code: str, source_slot: str, target_slots
     ):
         source = self._normalize_robot_slot(source_slot, "")
-        targets = [
-            self._normalize_robot_slot(s, "")
-            for s in (target_slots or [])
-            if str(s or "").strip()
-        ]
-        targets = list(dict.fromkeys([s for s in targets if s]))
+        targets = self._unique_robot_slots(target_slots or [])
         if not source or not targets:
             return str(execution_code or "")
 
@@ -167,56 +164,19 @@ class ShortcutHandlers:
         )
 
     def _parse_actions_from_code(self, execution_code: str):
-        lines = execution_code.splitlines()
         actions = []
-        for line in lines:
-            raw_line = str(line or "").strip()
-            if not raw_line:
+        for line in execution_code.splitlines():
+            raw = line.strip()
+            if not raw or raw.startswith("#"):
                 continue
-            if raw_line.startswith("#"):
-                continue
-
-            action_type = "python"
-            label = raw_line
-
-            m = re.search(r'magos\.animations_start\(["\'](.+?)["\']\)', raw_line)
-            if m:
-                action_type = "motion"
-                label = f"动作组: {m.group(1)}"
+            for pattern, action_type, template in _ACTION_PATTERNS:
+                match = re.search(pattern, raw)
+                if match:
+                    label = template.format(*match.groups())
+                    break
             else:
-                m = re.search(r'magos\.play_audio\(["\'](.+?)["\']\)', raw_line)
-                if m:
-                    action_type = "audio"
-                    label = f"语音: {m.group(1)}"
-                else:
-                    m = re.search(
-                        r'magos\.play_background_audio\(["\'](.+?)["\']\)', raw_line
-                    )
-                    if m:
-                        action_type = "music"
-                        label = f"背景音乐: {m.group(1)}"
-                    elif "magos.stop_background_audio(" in raw_line:
-                        action_type = "music"
-                        label = "停止背景音乐"
-                    else:
-                        m = re.search(r"magos\.change_emoji\((.+?)\)", raw_line)
-                        if m:
-                            action_type = "emoji"
-                            label = f"表情: {m.group(1)}"
-                        else:
-                            m = re.search(r"magos\.magos_time\((.+?)\)", raw_line)
-                            if m:
-                                action_type = "wait"
-                                label = f"暂停: {m.group(1)}s"
-                            else:
-                                m = re.search(
-                                    r'shortcut_action_start\(["\'](.+?)["\']\)',
-                                    raw_line,
-                                )
-                                if m:
-                                    action_type = "shortcut_ref"
-                                    label = f"快捷键动作: {m.group(1)}"
-            actions.append({"type": action_type, "label": label, "raw": raw_line})
+                action_type, label = "python", raw
+            actions.append({"type": action_type, "label": label, "raw": raw})
             if len(actions) >= 200:
                 break
         return actions
@@ -376,6 +336,37 @@ class ShortcutHandlers:
             },
         )
 
+    def _shortcut_decision(self, event_id, shortcut, event_type):
+        # A busy robot can be retried. Only consume the event on cancel or start.
+        if event_type in {"canceled", "executed"}:
+            with self._shortcut_stream_changed:
+                self._shortcut_pending_events.pop(event_id, None)
+        self._emit_shortcut_event({
+            "event_type": event_type,
+            "event_id": event_id,
+            "shortcut_id": shortcut.id,
+            "shortcut_name": shortcut.name,
+        })
+
+    def _validate_shortcut_targets(self, slots):
+        if not slots:
+            return None
+        if not getattr(self, "_magos_by_slot", None):
+            return jsonify(status="failed", message="Robot not connected"), 400
+        offline = []
+        for slot in slots:
+            robot = self._magos_by_slot.get(slot)
+            worker = robot.BLE_worker if robot else None
+            if not worker or not worker.is_connected():
+                offline.append(slot)
+        if offline:
+            return jsonify(
+                status="failed",
+                message=f"Target slots not connected: {', '.join(offline)}",
+                failed_slots=offline,
+            ), 400
+        return None
+
     def shortcut_actions_confirm(self):
         if not getattr(self, "shortcut_repo", None):
             return jsonify({"status": "failed", "message": "Shortcut runtime is not available"}), 503
@@ -399,62 +390,20 @@ class ShortcutHandlers:
             return jsonify({"status": "failed", "message": "Shortcut action not found"}), 404
 
         if not confirm:
-            with self._shortcut_stream_changed:
-                self._shortcut_pending_events.pop(event_id, None)
-            self._emit_shortcut_event(
-                {
-                    "event_type": "canceled",
-                    "event_id": event_id,
-                    "shortcut_id": shortcut.id,
-                    "shortcut_name": shortcut.name,
-                }
-            )
-            return jsonify({"status": "success", "message": "Canceled"})
+            self._shortcut_decision(event_id, shortcut, "canceled")
+            return jsonify(status="success", message="Canceled")
 
-        target_slots = []
-        if isinstance(raw_slots, list):
-            for item in raw_slots:
-                s = self._normalize_robot_slot(item, "")
-                if s and s not in target_slots:
-                    target_slots.append(s)
-        elif raw_slots:
-            s = self._normalize_robot_slot(raw_slots, "")
-            if s:
-                target_slots.append(s)
-
+        if not isinstance(raw_slots, list):
+            raw_slots = [raw_slots]
+        target_slots = self._unique_robot_slots(raw_slots)
         status = str(getattr(self.task_manager, "status_code", "") or "").lower()
         if status in {"running", "paused"}:
-            self._emit_shortcut_event(
-                {
-                    "event_type": "rejected_busy",
-                    "event_id": event_id,
-                    "shortcut_id": shortcut.id,
-                    "shortcut_name": shortcut.name,
-                }
-            )
-            return jsonify({"status": "failed", "message": "Robot is busy"}), 409
+            self._shortcut_decision(event_id, shortcut, "rejected_busy")
+            return jsonify(status="failed", message="Robot is busy"), 409
 
-        # 如果传了 target_slots，则要求至少有一个槽位，且对应机器人已连接
-        if target_slots:
-            if not getattr(self, "_magos_by_slot", None):
-                return jsonify({"status": "failed", "message": "Robot not connected"}), 400
-            invalid = []
-            for slot in target_slots:
-                mag = self._magos_by_slot.get(slot)
-                worker = mag.BLE_worker if mag else None
-                if not worker or not worker.is_connected():
-                    invalid.append(slot)
-            if invalid:
-                return (
-                    jsonify(
-                        {
-                            "status": "failed",
-                            "message": f"Target slots not connected: {', '.join(invalid)}",
-                            "failed_slots": invalid,
-                        }
-                    ),
-                    400,
-                )
+        error = self._validate_shortcut_targets(target_slots)
+        if error is not None:
+            return error
 
         slot_remap = None
         execution_override_code = ""
@@ -469,17 +418,10 @@ class ShortcutHandlers:
                     source_slots, target_slots
                 )
                 if map_error:
-                    return (
-                        jsonify(
-                            {
-                                "status": "failed",
-                                "message": map_error,
-                                "source_slots": source_slots,
-                                "target_slots": target_slots,
-                            }
-                        ),
-                        400,
-                    )
+                    return jsonify(
+                        status="failed", message=map_error,
+                        source_slots=source_slots, target_slots=target_slots,
+                    ), 400
 
         started = self._run_python_code_task(
             code=shortcut.execution_code,
@@ -492,17 +434,7 @@ class ShortcutHandlers:
         if not started:
             return jsonify({"status": "failed", "message": "Failed to start shortcut task"}), 500
 
-        with self._shortcut_stream_changed:
-            self._shortcut_pending_events.pop(event_id, None)
-
-        self._emit_shortcut_event(
-            {
-                "event_type": "executed",
-                "event_id": event_id,
-                "shortcut_id": shortcut.id,
-                "shortcut_name": shortcut.name,
-            }
-        )
+        self._shortcut_decision(event_id, shortcut, "executed")
         return jsonify({"status": "success", "message": "Shortcut action started"})
 
     def shortcut_actions_trigger(self):

@@ -1,0 +1,37 @@
+Offline runtime for the Magos camera page
+
+qrcode-generator 1.4.4, Copyright (c) 2009 Kazuhiko Arase, MIT
+https://www.npmjs.com/package/qrcode-generator/v/1.4.4
+Chart.js 4.4.1, MIT, see chart.js-LICENSE.md.txt
+https://www.npmjs.com/package/chart.js/v/4.4.1
+ExcelJS 4.4.0, MIT, see exceljs-LICENSE.txt
+https://www.npmjs.com/package/exceljs/v/4.4.0
+MediaPipe Tasks Vision 0.10.11 (JavaScript and WASM), Apache License 2.0
+https://www.npmjs.com/package/@mediapipe/tasks-vision/v/0.10.11
+MediaPipe Pose Landmarker Full, float16, version 1
+https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task
+SHA-256 5134a3aad27a58b93da0088d431f366da362b44e3ccfbe3462b3827a839011b1
+MediaPipe BlazeFace Short Range, float16, version 1
+https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite
+SHA-256 b4578f35940bf5a1a655214a1cce5cab13eba73c1297cd78e1a04c2380b0152f
+
+MIT License for qrcode-generator
+Copyright (c) 2009 Kazuhiko Arase
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
