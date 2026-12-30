@@ -3,168 +3,27 @@
 import threading
 import time
 
-from HttpServer.mylib import Magos, action_groups, ble_angle
+from HttpServer.mylib import Magos, action_groups
 from HttpServer.mylib.Magos import RESET_INITIAL_POSITIONS
 
 
 class ActionMotion:
     """Prepare action frames and read or apply calibrated robot poses."""
 
-    def _normalize_action_group(self, payload, source, mag=None, preserve_raw=False, raw_output=False):
-        get_default_speed = getattr(mag, "get_servo_speed_actual", Magos.get_global_servo_speed_actual)
-        return action_groups.normalize_payload(
-            payload, source=source, calibration=self._get_mag_server_clamp(mag),
-            default_speed=get_default_speed(), preserve_raw=preserve_raw, raw_output=raw_output,
-        )
-
-    def _prepare_workbench_action(self, data, source, mag, *, raw_output=False):
-        frames = data.get("frames")
-        # Older workbench clients sent named slider positions and did not declare a unit.
-        # Their numeric speed kept the legacy UI/actual compatibility convention.
-        if "servos" in data or (
-            isinstance(frames, list) and frames and isinstance(frames[0], dict)
-            and "servos" in frames[0]
-        ):
-            frames = [data] if frames is None else frames
-            if not isinstance(frames, list):
-                raise ValueError("Invalid action frames")
-            converted = []
-            for index, frame in enumerate(frames, 1):
-                servos = frame.get("servos") if isinstance(frame, dict) else None
-                if not isinstance(servos, dict):
-                    raise ValueError(f"{source} 第 {index} 帧缺少舵机位置")
-                joint_angles = [
-                    int(round(float(servos[key]))) if servos.get(key) is not None else None
-                    for key in action_groups.SERVO_KEYS
-                ]
-                speed_input = frame.get("speed")
-                converted.append({
-                    "joint_angles": joint_angles,
-                    "duration": float(frame.get("duration", 1.0)),
-                    "speed": Magos.resolve_action_speed(speed_input) if speed_input is not None else None,
-                    "emoji": Magos.normalize_action_emoji(frame.get("emoji")),
-                    "action_name": frame.get("action_name") or frame.get("name"),
-                })
-            data = {
-                **data, "frames": converted, "joint_angles_unit": "degree",
-                "servo_ids": list(range(ble_angle.SERVO_COUNT)),
-                "start_delay": Magos.normalize_action_start_delay(data.get("start_delay")),
-            }
-        return self._normalize_action_group(data, source, mag, raw_output=raw_output or data.get("joint_angles_unit") == "raw")
-
-    def _get_mag_server_clamp(self, mag=None):
-        target_mag = mag or getattr(self, "magos", None)
-        if target_mag and hasattr(target_mag, "ServerClamp"):
-            return target_mag.ServerClamp
-        return {}
-
-    def _angle_to_raw_value(self, servo_key: str, angle_value, mag=None) -> int:
-        try:
-            target = float(angle_value)
-        except (TypeError, ValueError):
-            raise ValueError(f"Invalid angle for {servo_key}")
-        target = max(0.0, min(180.0, target))
-
-        clamp = self._get_mag_server_clamp(mag)
-        return int(round(Magos.interpolate_servo_position(target, clamp.get(servo_key, (500, 500, 500)))))
-
-    def _default_action_joint_angles(self, mag=None):
-        target_mag = mag or getattr(self, "magos", None)
-        defaults = None
-        try:
-            if target_mag:
-                defaults = target_mag.get_all_servos_positions()
-        except Exception:
-            defaults = None
-
-        if isinstance(defaults, (list, tuple)):
-            values = [int(v) if v is not None else 500 for v in defaults]
-        else:
-            values = []
-
-        if len(values) < 10:
-            values = []
-            limits = []
-            if target_mag and getattr(target_mag, "robotData", None):
-                limits = getattr(target_mag.robotData, "raw_limits", []) or []
-            for lo, hi in limits[:10]:
-                values.append(int((int(lo) + int(hi)) / 2))
-            while len(values) < 10:
-                values.append(500)
-
-        return values[:10]
-
     def _action_group_servo_mapping(self):
+        # UI order runs from the left shoulder to the right hand.
         return [
-            {
-                "payload_key": "left_shoulder",
-                "clamp_key": "LeftShoulder",
-                "raw_index": 5,
-                "command_index": 5,
-            },
-            {
-                "payload_key": "left_arm",
-                "clamp_key": "LeftArm",
-                "raw_index": 4,
-                "command_index": 4,
-            },
-            {
-                "payload_key": "left_hand",
-                "clamp_key": "LeftHand",
-                "raw_index": 3,
-                "command_index": 3,
-            },
-            {
-                "payload_key": "right_shoulder",
-                "clamp_key": "RightShoulder",
-                "raw_index": 2,
-                "command_index": 2,
-            },
-            {
-                "payload_key": "right_arm",
-                "clamp_key": "RightArm",
-                "raw_index": 1,
-                "command_index": 1,
-            },
-            {
-                "payload_key": "right_hand",
-                "clamp_key": "RightHand",
-                "raw_index": 0,
-                "command_index": 0,
-            },
+            {"payload_key": action_groups.SERVO_KEYS[i],
+             "clamp_key": action_groups.SERVO_CLAMP_KEYS[i], "raw_index": i}
+            for i in reversed(range(len(action_groups.SERVO_KEYS)))
         ]
 
-    def _raw_to_angle_value(self, servo_key: str, raw_value, mag=None) -> int:
-        try:
-            raw_target = float(raw_value)
-        except (TypeError, ValueError):
+    def _raw_to_angle_value(self, servo_key, raw_value, mag=None):
+        """Use the same integer targets as playback. Missing samples start at neutral."""
+        if raw_value is None:
             return 90
-
-        best_angle = 90
-        best_error = float("inf")
-        for angle in range(181):
-            estimate_raw = self._angle_to_raw_value(servo_key, angle, mag=mag)
-            error = abs(estimate_raw - raw_target)
-            if error < best_error:
-                best_error = error
-                best_angle = angle
-        return int(max(0, min(180, best_angle)))
-
-    def _raw_to_ui_angle_for_action_group(
-        self, mag, mapping, raw_value, prefer_robot_data=True
-    ) -> int:
-        raw_index = int(mapping.get("raw_index", 0))
-        clamp_key = mapping.get("clamp_key", "")
-        if prefer_robot_data and mag and getattr(mag, "robotData", None):
-            rd = mag.robotData
-            cached_angles = getattr(rd, "_last_position_angle", None)
-            if isinstance(cached_angles, list) and raw_index < len(cached_angles):
-                try:
-                    ui_angle = int(cached_angles[raw_index])
-                    return int(max(0, min(180, ui_angle)))
-                except (TypeError, ValueError):
-                    pass
-        return self._raw_to_angle_value(clamp_key, raw_value, mag=mag)
+        calibration = getattr(mag, "ServerClamp", Magos.MagosRobot.ServerClamp)[servo_key]
+        return min(range(181), key=lambda a: abs(action_groups.angle_to_raw(a, calibration) - raw_value))
 
     def _build_action_group_pose_from_reset_targets(self, mag=None):
         return {
@@ -191,9 +50,46 @@ class ActionMotion:
             )
         return rows
 
+    def _reset_pose_report(self, mag, before: dict, snapshot: dict) -> dict:
+        """Keep slider targets separate from the physical positions read back over BLE."""
+        targets = self._build_action_group_pose_from_reset_targets(mag=mag)
+        mapping = self._action_group_servo_mapping()
+        live = str(snapshot.get("source") or "").lower() == "live"
+        positions = snapshot.get("raw_positions", {})
+        verified = live and all(
+            positions.get(item["raw_index"]) == RESET_INITIAL_POSITIONS[item["raw_index"]]
+            for item in mapping
+        )
+
+        max_delta = 0
+        for key in before.keys() | targets.keys():
+            try:
+                delta = abs(float(targets.get(key, 0)) - float(before.get(key, 0)))
+            except (TypeError, ValueError):
+                continue
+            max_delta = max(max_delta, delta)
+
+        return {
+            "before_source": "cache",
+            "after_source": snapshot.get("source") if verified else "reset_target",
+            "after_servos_source": "reset_target",
+            "before_servos": before,
+            "after_servos": targets,
+            "after_servos_live": (snapshot.get("servos") or {}) if live else {},
+            "before_received_count": 0,
+            "after_received_count": snapshot.get("received_count", 0),
+            "verified": verified,
+            "max_servo_angle_delta": max_delta,
+            "reset_targets_raw": {
+                item["payload_key"]: RESET_INITIAL_POSITIONS[item["raw_index"]]
+                for item in mapping if item["raw_index"] < len(RESET_INITIAL_POSITIONS)
+            },
+            "mapping_debug": self._build_reset_mapping_debug(mag=mag),
+        }
+
     def _read_action_group_pose_snapshot(self, mag=None, timeout_ms=500):
         target_mag = mag or getattr(self, "magos", None)
-        pose = self._build_action_group_pose(mag=target_mag, prefer_robot_data=False)
+        pose = self._build_action_group_pose(mag=target_mag)
         worker = getattr(target_mag, "BLE_worker", None)
         if not worker or not worker.is_connected():
             return {"source": "cache", "servos": pose, "received_count": 0}
@@ -253,26 +149,17 @@ class ActionMotion:
             raise RuntimeError(f"BLE not connected for slot {slot}")
         mag.handle_reset()
 
-    def _build_action_group_pose(self, mag=None, prefer_robot_data=True):
-        target_mag = mag or getattr(self, "magos", None)
-        joint_angles = self._default_action_joint_angles(mag=target_mag)
-        if target_mag and getattr(target_mag, "robotData", None):
-            try:
-                raw_positions = target_mag.robotData.extractCurrent_rawPos()
-                if isinstance(raw_positions, (list, tuple)) and len(raw_positions) >= 6:
-                    joint_angles = [
-                        int(v) if v is not None else 500 for v in raw_positions[:10]
-                    ]
-            except Exception:
-                joint_angles = self._default_action_joint_angles(mag=target_mag)
-        pose = {}
-        for mapping in self._action_group_servo_mapping():
-            raw_index = mapping["raw_index"]
-            raw_value = joint_angles[raw_index] if raw_index < len(joint_angles) else 500
-            pose[mapping["payload_key"]] = self._raw_to_ui_angle_for_action_group(
-                target_mag, mapping, raw_value, prefer_robot_data=prefer_robot_data
+    def _build_action_group_pose(self, mag=None):
+        """Use original positions for joints missing from a partial BLE reply."""
+        target = mag or getattr(self, "magos", None)
+        robot = getattr(target, "robotData", None)
+        positions = robot.workbench_positions() if robot else [None] * len(action_groups.SERVO_KEYS)
+        return {
+            item["payload_key"]: self._raw_to_angle_value(
+                item["clamp_key"], positions[item["raw_index"]], mag=target
             )
-        return pose
+            for item in self._action_group_servo_mapping()
+        }
 
     def _read_action_group_pose_snapshot_with_retries(
         self, mag=None, timeout_ms=1200, retries=3, interval_sec=0.4

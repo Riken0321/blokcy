@@ -198,6 +198,7 @@ class FrontendHandlers:
             except OSError:
                 info["version"] = None
         response = jsonify(info)
+        response.headers["X-Magos-Launch"] = self._launch_id
         response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -205,7 +206,7 @@ class FrontendHandlers:
         return render_template("shudu.html")
 
     def habcam(self):
-        return render_template("RehabCam.html")
+        return render_template("RehabCam.html", mobile_camera=self._is_tunnel_request())
 
     def data(self):
         return render_template("DataManager.html")

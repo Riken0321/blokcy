@@ -2,6 +2,7 @@
 
 import asyncio
 import unittest
+from unittest.mock import patch
 
 from HttpServer.myFlask import FlaskApp
 from HttpServer.mylib.BLE import BLEController, BLEWorker, WRITE_UUID
@@ -27,7 +28,8 @@ class _FakeClient:
 
 
 def _controller(client, *, connected=True):
-    controller = BLEController.__new__(BLEController)
+    with patch("HttpServer.mylib.BLE.MusicManager"):
+        controller = BLEController()
     controller.client = client
     controller.is_connected = connected
     controller.CONTROL_MODE_WRITE_TIMEOUT_SEC = 0.01

@@ -6,10 +6,13 @@ import os
 import threading
 import time
 import webbrowser
+from urllib.parse import urljoin
 
+import requests
 from flask import jsonify, request
 
 from HttpServer.access_log import _access_logger
+from HttpServer.services.instance_handoff import retire_older_instances
 
 
 class ApplicationLifecycle:
@@ -19,6 +22,7 @@ class ApplicationLifecycle:
         self._shutdown_lock = threading.Lock()
         self._shutdown_scheduled = False
         self._shutdown_generation = 0
+        self._being_replaced = False
         self._client_lock = threading.Lock()
         self._client_sessions = {}
         self._browser_clients_seen = False
@@ -36,6 +40,9 @@ class ApplicationLifecycle:
         return False
 
     def _cleanup_before_exit(self):
+        camera = getattr(self, "lan_camera", None)
+        if camera is not None:
+            camera.stop()
         manager = getattr(self, "_local_tunnel", None)
         if manager is not None:
             try:
@@ -71,10 +78,11 @@ class ApplicationLifecycle:
             except Exception as exc:
                 print(f"BLE disconnect on shutdown slot {slot}: {exc}")
 
-    def request_shutdown(self, delay_sec=5.0):
+    def request_shutdown(self, delay_sec=5.0, *, replacing=False):
         with self._shutdown_lock:
-            if self._shutdown_scheduled:
+            if self._being_replaced or (self._shutdown_scheduled and not replacing):
                 return False
+            self._being_replaced = replacing
             self._shutdown_scheduled = True
             self._shutdown_generation += 1
             generation = self._shutdown_generation
@@ -98,6 +106,8 @@ class ApplicationLifecycle:
 
     def cancel_shutdown(self):
         with self._shutdown_lock:
+            if self._being_replaced:
+                return False
             self._shutdown_generation += 1
             self._shutdown_scheduled = False
         return True
@@ -105,7 +115,13 @@ class ApplicationLifecycle:
     def app_shutdown(self):
         if not self._is_local_shutdown_request():
             return jsonify({"status": "failed", "message": "Local requests only"}), 403
-        accepted = self.request_shutdown()
+        target = request.headers.get("X-Magos-Replace")
+        if target:
+            if request.method != "POST" or target != self._launch_id:
+                return jsonify(status="failed", message="Different launch"), 409
+            accepted = self.request_shutdown(0.2, replacing=True)
+        else:
+            accepted = self.request_shutdown()
         return jsonify(
             {
                 "status": "success",
@@ -258,9 +274,21 @@ class ApplicationLifecycle:
     def test_connection(self):
         return {"status": "success", "message": "Backend is online!"}
 
-    def open_broweser(self, url):
-        time.sleep(2.5)
-        try:
-            webbrowser.open(url)
-        except:
-            pass
+    def _open_browser_when_ready(self, url, open_browser=True):
+        """Only navigate once this specific launch answers on its own port."""
+        deadline = time.monotonic() + 15
+        with requests.Session() as client:
+            client.trust_env = False
+            while time.monotonic() < deadline:
+                try:
+                    response = client.get(urljoin(url, "/api/build-info"), timeout=0.75, allow_redirects=False)
+                    if response.status_code == 200 and response.headers.get("X-Magos-Launch") == self._launch_id:
+                        if open_browser and not webbrowser.open_new_tab(url):
+                            _access_logger.error("Browser did not open %s", url)
+                            return
+                        retire_older_instances()
+                        return
+                except requests.RequestException:
+                    pass
+                time.sleep(0.1)
+        _access_logger.error("Timed out waiting for the current Magos launch at %s", url)

@@ -121,9 +121,9 @@ class BleRenameSlotTests(unittest.TestCase):
             / "index.js"
         )
         text = index_js.read_text(encoding="utf-8")
-        rename_fn = text.split("async function submitBleRename", 1)[1].split(
-            "if (BtnRename)", 1
-        )[0]
+        # 函数内部也会检查 BtnRename。只在顶格的函数结束处截断。
+        rename_fn = text.split("async function submitBleRename", 1)[1].split("\n}", 1)[0]
+        self.assertIn('fetch("/api/ble/rename"', rename_fn)
         self.assertIn("JSON.stringify({ new_name: trimmed, slot })", rename_fn)
         self.assertIn("getSelectedOtaSlot()", rename_fn)
         self.assertNotIn("AboutBleRenameSlotSelect", text)

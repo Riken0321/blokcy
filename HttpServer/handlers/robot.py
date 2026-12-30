@@ -1,13 +1,14 @@
 """Robot slot setup, reset, operating mode, speed, status and device settings."""
 
-import re
 import threading
 import time
 
 from flask import jsonify, request
 
 from HttpServer.handlers.bluetooth import BluetoothHandlers
+from HttpServer.handlers.device_ids import update_device_id
 from HttpServer.mylib import BLE, Magos, TaskManager
+from HttpServer.services.robot_status import robot_status_payload, slot_status
 
 
 class RobotHandlers(BluetoothHandlers):
@@ -96,9 +97,10 @@ class RobotHandlers(BluetoothHandlers):
                     if slot not in outcomes:
                         outcomes[slot] = TimeoutError("reset timed out")
 
-        success_slots = sorted(s for s, o in outcomes.items() if o == "success")
+        success_slots = sorted(slot for slot, outcome in outcomes.items() if outcome == "success")
         failed_slots = [
-            {"slot": s, "error": str(o)} for s, o in outcomes.items() if o != "success"
+            {"slot": slot, "error": str(outcome)}
+            for slot, outcome in outcomes.items() if outcome != "success"
         ]
         return {
             "success_slots": success_slots,
@@ -168,23 +170,43 @@ class RobotHandlers(BluetoothHandlers):
                 }
             ), 409
 
-        pending = []
-        failed = []
+        success, failed = self._broadcast_control_mode(connected, mode)
+        results = [{"slot": slot, "status": "success"} for slot in success]
+        results.extend({"slot": row["slot"], "status": "failed", "reason": row["reason"]} for row in failed)
+        results.extend({"slot": slot, "status": "skipped"} for slot in skipped)
+        if not success:
+            status = "failed"
+        elif failed:
+            status = "partial"
+        else:
+            status = "success"
+        return jsonify(
+            status=status,
+            mode=mode,
+            success=success,
+            failed=failed,
+            skipped=skipped,
+            results=results,
+            **self._control_mode_status(),
+        ), 200 if success else 502
+
+    def _broadcast_control_mode(self, connected, mode):
+        """Queue all writes before waiting and update only successful slots."""
+        pending, success, failed = [], [], []
         for slot in self.ROBOT_SLOTS:
             if slot not in connected:
                 continue
-            mag = self._magos_by_slot.get(slot)
-            worker = mag.BLE_worker if mag else None
+            robot = self._magos_by_slot.get(slot)
+            worker = robot.BLE_worker if robot else None
             try:
                 pending.append((slot, worker.send_control_mode(mode)))
             except Exception as exc:
                 failed.append({"slot": slot, "reason": str(exc)})
 
-        success = []
-        for slot, write_future in pending:
+        for slot, future in pending:
             try:
-                if write_future is not None and hasattr(write_future, "result"):
-                    write_future.result(timeout=3.0)
+                if future is not None and hasattr(future, "result"):
+                    future.result(timeout=3.0)
                 success.append(slot)
             except Exception as exc:
                 failed.append({"slot": slot, "reason": str(exc)})
@@ -193,31 +215,7 @@ class RobotHandlers(BluetoothHandlers):
             with self._control_mode_lock:
                 for slot in success:
                     self._control_mode_by_slot[slot] = mode
-
-        state = self._control_mode_status()
-        results = [
-            {"slot": slot, "status": "success"}
-            for slot in success
-        ] + [
-            {"slot": row["slot"], "status": "failed", "reason": row["reason"]}
-            for row in failed
-        ] + [
-            {"slot": slot, "status": "skipped"}
-            for slot in skipped
-        ]
-        http_status = 200 if success else 502
-        response_status = "success" if success and not failed else ("partial" if success else "failed")
-        return jsonify(
-            {
-                "status": response_status,
-                "mode": mode,
-                "success": success,
-                "failed": failed,
-                "skipped": skipped,
-                "results": results,
-                **state,
-            }
-        ), http_status
+        return success, failed
 
     def global_servo_speed(self):
         """Read or update the process-wide user speed shared by every slot."""
@@ -269,50 +267,23 @@ class RobotHandlers(BluetoothHandlers):
             success = result["success_slots"]
             skipped = result["skipped_slots"]
             failed = result["failed_slots"]
-            attempted = len(success) + len(failed)
-
-            if attempted == 0:
-                return (
-                    jsonify(
-                        {
-                            "status": "failed",
-                            "message": "No connected robots",
-                            "skipped_slots": skipped,
-                        }
-                    ),
-                    409,
-                )
-
+            if not success and not failed:
+                return jsonify(
+                    status="failed", message="No connected robots", skipped_slots=skipped
+                ), 409
+            if not success:
+                return jsonify(
+                    status="failed", message="Robot reset failed",
+                    failed_slots=failed, skipped_slots=skipped,
+                ), 500
             if failed:
-                if success:
-                    return jsonify(
-                        {
-                            "status": "partial",
-                            "message": "Some robots reset failed",
-                            "reset_slots": success,
-                            "failed_slots": failed,
-                            "skipped_slots": skipped,
-                        }
-                    )
-                return (
-                    jsonify(
-                        {
-                            "status": "failed",
-                            "message": "Robot reset failed",
-                            "failed_slots": failed,
-                            "skipped_slots": skipped,
-                        }
-                    ),
-                    500,
+                return jsonify(
+                    status="partial", message="Some robots reset failed",
+                    reset_slots=success, failed_slots=failed, skipped_slots=skipped,
                 )
-
             return jsonify(
-                {
-                    "status": "success",
-                    "message": "Robot reset successfully",
-                    "reset_slots": success,
-                    "skipped_slots": skipped,
-                }
+                status="success", message="Robot reset successfully",
+                reset_slots=success, skipped_slots=skipped,
             )
         except Exception as e:
             print(f"Reset failed: {e}")
@@ -321,334 +292,109 @@ class RobotHandlers(BluetoothHandlers):
             self.task_manager.finish_reset()
 
     def robot_status(self):
-        """Get robot status."""
+        """Return one consistent snapshot for both status endpoints."""
         try:
             task_status = self.task_manager.status_code
             updated_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            slots_out = []
+            robots = getattr(self, "_magos_by_slot", None) or {}
+            slots = []
+            for slot in self.ROBOT_SLOTS:
+                robot = robots.get(slot)
+                worker = robot.BLE_worker if robot else None
+                binding = (self.slot_bindings or {}).get(slot) or {}
+                slots.append(slot_status(slot, worker, binding, getattr(self, "license_manager", None)))
 
-            def _battery_from_handle(dh):
-                if not dh:
-                    return None
-                raw_battery = getattr(dh, "battery_val", None)
-                if raw_battery is None:
-                    return None
-                try:
-                    b = int(raw_battery)
-                    if b < 0:
-                        b = 0
-                    if b > 100:
-                        b = 100
-                    return b
-                except (ValueError, TypeError):
-                    return None
-
-            for s in self.ROBOT_SLOTS:
-                mag = self._magos_by_slot.get(s) if getattr(self, "_magos_by_slot", None) else None
-                w = mag.BLE_worker if mag else None
-                conn = bool(w.is_connected()) if w else False
-                dh = w.ble_handle if w else None
-                bind = (self.slot_bindings or {}).get(s) or {}
-                device_name = (
-                    str(getattr(dh, "device_name", "") or "").strip()
-                    or str(bind.get("display_name") or bind.get("name") or "").strip()
-                )
-                addr = str(getattr(dh, "device_address", "") or bind.get("address") or "").strip().upper()
-                firmware_version = getattr(dh, "firmware_version", None) if dh else None
-                agent_id = getattr(dh, "agent_id", None) if dh else None
-                voice_id = getattr(dh, "voice_id", None) if dh and conn else None
-                conn_interval_target_units = (
-                    getattr(dh, "conn_interval_target_units", None) if dh else None
-                )
-                conn_interval_target_ms = (
-                    getattr(dh, "conn_interval_target_ms", None) if dh else None
-                )
-                conn_interval_rx_units = (
-                    getattr(dh, "conn_interval_rx_units", None) if dh else None
-                )
-                conn_interval_rx_ms = getattr(dh, "conn_interval_rx_ms", None) if dh else None
-                bat = _battery_from_handle(dh)
-                license_agent_allowed = None
-                aid_str = str(agent_id or "").strip()
-                if aid_str and getattr(self, "license_manager", None):
-                    try:
-                        license_agent_allowed = bool(
-                            self.license_manager.is_agent_allowed(aid_str)
-                        )
-                    except Exception:
-                        license_agent_allowed = None
-                slots_out.append(
-                    {
-                        "slot": s,
-                        "is_connected": conn,
-                        "connected": conn,
-                        "isConnected": conn,
-                        "device_name": device_name,
-                        "address": addr,
-                        "battery": bat,
-                        "firmware_version": firmware_version,
-                        "firmwareVersion": firmware_version,
-                        "agent_id": agent_id,
-                        "agentId": agent_id,
-                        "voice_id": voice_id,
-                        "voiceId": voice_id,
-                        "note_list": getattr(dh, "note_list", None) if conn else None,
-                        "note_list_pending": conn and getattr(dh, "note_list_pending", False),
-                        "license_agent_allowed": license_agent_allowed,
-                        "licenseAgentAllowed": license_agent_allowed,
-                        "conn_interval_target_units": conn_interval_target_units,
-                        "conn_interval_target_ms": conn_interval_target_ms,
-                        "conn_interval_rx_units": conn_interval_rx_units,
-                        "conn_interval_rx_ms": conn_interval_rx_ms,
-                    }
-                )
-
-            any_connected = any(bool(r.get("is_connected")) for r in slots_out)
-
-            slot_a = next((r for r in slots_out if r.get("slot") == "A"), None)
-            if slot_a:
-                device_name = slot_a.get("device_name") or ""
-                firmware_version = slot_a.get("firmware_version")
-                agent_id = slot_a.get("agent_id")
-                voice_id = slot_a.get("voice_id")
-                conn_interval_target_units = slot_a.get("conn_interval_target_units")
-                conn_interval_target_ms = slot_a.get("conn_interval_target_ms")
-                conn_interval_rx_units = slot_a.get("conn_interval_rx_units")
-                conn_interval_rx_ms = slot_a.get("conn_interval_rx_ms")
-                battery = slot_a.get("battery")
-            else:
-                device_name = ""
-                firmware_version = None
-                agent_id = None
-                voice_id = None
-                conn_interval_target_units = None
-                conn_interval_target_ms = None
-                conn_interval_rx_units = None
-                conn_interval_rx_ms = None
-                battery = None
-
-            is_connected = any_connected
-
-            response_data = {
-                "is_connected": is_connected,
-                "connected": is_connected,
-                "isConnected": is_connected,
-                "any_connected": any_connected,
-                "device_name": device_name,
-                "connected_device": device_name,
-                "name": device_name,
-                "status": task_status,
-                "motion_error": getattr(self.task_manager, "motion_error", ""),
-                "battery": battery,
-                "firmware_version": firmware_version,
-                "firmwareVersion": firmware_version,
-                "agent_id": agent_id,
-                "agentId": agent_id,
-                "voice_id": voice_id,
-                "voiceId": voice_id,
-                "conn_interval_target_units": conn_interval_target_units,
-                "connIntervalTargetUnits": conn_interval_target_units,
-                "conn_interval_target_ms": conn_interval_target_ms,
-                "connIntervalTargetMs": conn_interval_target_ms,
-                "conn_interval_rx_units": conn_interval_rx_units,
-                "connIntervalRxUnits": conn_interval_rx_units,
-                "conn_interval_rx_ms": conn_interval_rx_ms,
-                "connIntervalRxMs": conn_interval_rx_ms,
-                "updated_at": updated_at,
-                "slots": slots_out,
-            }
-            return jsonify(response_data)
-        except Exception as e:
-            print(f"Get status failed: {e}")
-            return jsonify({"error": str(e)}), 500
+            motion_error = getattr(self.task_manager, "motion_error", "")
+            return jsonify(robot_status_payload(slots, task_status, motion_error, updated_at))
+        except Exception as exc:
+            print(f"Get status failed: {exc}")
+            return jsonify({"error": str(exc)}), 500
 
     def set_battery_display(self):
-        """Set battery display mode."""
+        """Explicit targets report individual failures. Older clients omit slots."""
         try:
             data = request.get_json(silent=True) or {}
-            if not data or "display_mode" not in data:
-                return jsonify({"status": "failed", "message": "Missing 'display_mode' parameter"}), 400
+            if "display_mode" not in data:
+                return jsonify(status="failed", message="Missing 'display_mode' parameter"), 400
 
             mode = int(data["display_mode"])
-            enabled = (mode == 1)
-
             raw_slots = data.get("slots")
-            target_slots = []
-            if isinstance(raw_slots, list):
-                for item in raw_slots:
-                    s = self._normalize_robot_slot(item, "")
-                    if s and s not in target_slots:
-                        target_slots.append(s)
-            elif raw_slots:
-                s = self._normalize_robot_slot(raw_slots, "")
-                if s:
-                    target_slots.append(s)
+            if not isinstance(raw_slots, list):
+                raw_slots = [raw_slots]
+            targets = self._unique_robot_slots(raw_slots)
+            if not targets:
+                return self._set_default_battery_display(mode)
 
-            # 兼容旧逻辑：未指定 slots 时，沿用默认槽位实例（含 mock 行为）
-            if not target_slots:
-                is_mock = True
-                if is_mock and (
-                    not self.magos
-                    or not self.magos.BLE_worker
-                    or not self.magos.BLE_worker.is_connected()
-                ):
-                    print(
-                        f"[MOCK] 模拟发送指令: Set Battery Display -> {'ON' if enabled else 'OFF'}"
-                    )
-                    return jsonify(
-                        {
-                            "status": "success",
-                            "mode": mode,
-                            "target_slots": ["A"],
-                            "success_count": 1,
-                            "failed_count": 0,
-                            "failed_slots": [],
-                            "results": [
-                                {
-                                    "slot": "A",
-                                    "status": "success",
-                                    "message": f"[MOCK] Battery display set to {'ON' if enabled else 'OFF'}",
-                                }
-                            ],
-                            "message": f"[MOCK] Battery display set to {'ON' if enabled else 'OFF'}",
-                        }
-                    )
-
-                if not self.magos or not self.magos.BLE_worker:
-                    return (
-                        jsonify({"status": "failed", "message": "BLE worker not initialized"}),
-                        500,
-                    )
-                if not self.magos.BLE_worker.is_connected():
-                    return jsonify({"status": "failed", "message": "Robot not connected"}), 400
-
-                self.magos.BLE_worker.set_battery_display_mode(enabled)
-                return jsonify(
-                    {
-                        "status": "success",
-                        "mode": mode,
-                        "target_slots": ["A"],
-                        "success_count": 1,
-                        "failed_count": 0,
-                        "failed_slots": [],
-                        "results": [
-                            {
-                                "slot": "A",
-                                "status": "success",
-                                "message": f"Battery display set to {'ON' if enabled else 'OFF'}",
-                            }
-                        ],
-                        "message": f"Battery display set to {'ON' if enabled else 'OFF'}",
-                    }
-                )
-
-            results = []
-            for slot in target_slots:
-                row = {"slot": slot, "status": "failed", "message": ""}
-                try:
-                    mag = self._magos_by_slot.get(slot)
-                    worker = mag.BLE_worker if mag else None
-                    if not worker:
-                        row["message"] = "BLE worker not initialized"
-                    elif not worker.is_connected():
-                        row["message"] = "Robot not connected"
-                    else:
-                        worker.set_battery_display_mode(enabled)
-                        row["status"] = "success"
-                        row["message"] = f"Battery display set to {'ON' if enabled else 'OFF'}"
-                except Exception as slot_error:
-                    row["message"] = str(slot_error)
-                results.append(row)
-
-            success_count = sum(1 for r in results if r.get("status") == "success")
-            failed = [r for r in results if r.get("status") != "success"]
-            failed_count = len(failed)
-            failed_slots = [str(r.get("slot") or "").upper() for r in failed if r.get("slot")]
-            if success_count > 0 and failed_count == 0:
-                status = "success"
-                message = f"Battery display set for {success_count} device(s)"
-            elif success_count > 0:
-                status = "partial"
-                message = f"Applied to {success_count} device(s), {failed_count} failed"
-            else:
+            results = [self._set_slot_battery_display(slot, mode == 1) for slot in targets]
+            failed = [row["slot"] for row in results if row["status"] != "success"]
+            succeeded = len(results) - len(failed)
+            if not succeeded:
                 status = "failed"
                 message = "No target device updated"
+            elif failed:
+                status = "partial"
+                message = f"Applied to {succeeded} device(s), {len(failed)} failed"
+            else:
+                status = "success"
+                message = f"Battery display set for {succeeded} device(s)"
 
             return jsonify(
-                {
-                    "status": status,
-                    "mode": mode,
-                    "target_slots": target_slots,
-                    "success_count": success_count,
-                    "failed_count": failed_count,
-                    "failed_slots": failed_slots,
-                    "results": results,
-                    "message": message,
-                }
+                status=status,
+                mode=mode,
+                target_slots=targets,
+                success_count=succeeded,
+                failed_count=len(failed),
+                failed_slots=failed,
+                results=results,
+                message=message,
             )
+        except Exception as exc:
+            print(f"Set battery display failed: {exc}")
+            return jsonify(status="failed", message=str(exc)), 500
 
-        except Exception as e:
-            print(f"Set battery display failed: {e}")
-            return jsonify({"status": "failed", "message": str(e)}), 500
+    def _set_default_battery_display(self, mode):
+        """Preserve the offline preview and the single-slot response of legacy clients."""
+        enabled = mode == 1
+        label = "ON" if enabled else "OFF"
+        worker = self.magos.BLE_worker if self.magos else None
+        if not worker or not worker.is_connected():
+            print(f"[MOCK] 模拟发送指令: Set Battery Display -> {label}")
+            message = f"[MOCK] Battery display set to {label}"
+        else:
+            # Recheck the live worker before sending, since it can disconnect after preview.
+            if not self.magos or not self.magos.BLE_worker:
+                return jsonify(status="failed", message="BLE worker not initialized"), 500
+            if not self.magos.BLE_worker.is_connected():
+                return jsonify(status="failed", message="Robot not connected"), 400
+            self.magos.BLE_worker.set_battery_display_mode(enabled)
+            message = f"Battery display set to {label}"
+
+        return jsonify(
+            status="success",
+            mode=mode,
+            target_slots=["A"],
+            success_count=1,
+            failed_count=0,
+            failed_slots=[],
+            results=[{"slot": "A", "status": "success", "message": message}],
+            message=message,
+        )
+
+    def _set_slot_battery_display(self, slot: str, enabled: bool) -> dict:
+        try:
+            robot = self._magos_by_slot.get(slot)
+            worker = robot.BLE_worker if robot else None
+            if not worker:
+                message = "BLE worker not initialized"
+            elif not worker.is_connected():
+                message = "Robot not connected"
+            else:
+                worker.set_battery_display_mode(enabled)
+                message = f"Battery display set to {'ON' if enabled else 'OFF'}"
+                return {"slot": slot, "status": "success", "message": message}
+        except Exception as exc:
+            message = str(exc)
+        return {"slot": slot, "status": "failed", "message": message}
 
     def set_ai_agent(self):
-        try:
-            data = request.get_json(silent=True) or {}
-            agent_id = str(data.get("agent_id") or data.get("agentId") or "").strip()
-            if not agent_id:
-                return jsonify({"status": "failed", "message": "Missing 'agent_id' parameter"}), 400
-            if len(agent_id.encode("utf-8")) > 64:
-                return jsonify({"status": "failed", "message": "agent_id too long (max 64 bytes)"}), 400
-            if not re.fullmatch(r"\d{19}", agent_id):
-                return (
-                    jsonify(
-                        {
-                            "status": "failed",
-                            "message": "Invalid agent_id (19 digits required)",
-                        }
-                    ),
-                    400,
-                )
-
-            raw_slot = data.get("slot") or data.get("Slot") or data.get("slot_id")
-            slot = self._normalize_robot_slot(raw_slot, "A") if raw_slot else "A"
-
-            mag = (self._magos_by_slot or {}).get(slot) if getattr(self, "_magos_by_slot", None) else None
-            if not mag:
-                mag = self.magos
-            if not mag:
-                return jsonify({"status": "failed", "message": "Magos not initialized"}), 500
-
-            worker = getattr(mag, "BLE_worker", None)
-            if not worker or not worker.is_connected():
-                return (
-                    jsonify(
-                        {
-                            "status": "failed",
-                            "code": "slot_not_connected",
-                            "message": f"Slot {slot} is not connected",
-                            "slot": slot,
-                        }
-                    ),
-                    409,
-                )
-
-            ok = bool(mag.set_ai_agent_id(agent_id))
-            if ok and worker and worker.ble_handle:
-                worker.ble_handle.agent_id = agent_id
-
-            if not ok:
-                return jsonify({"status": "failed", "message": "Failed to set AI agent ID", "slot": slot}), 500
-
-            return jsonify(
-                {
-                    "status": "success",
-                    "message": "AI agent ID updated",
-                    "agent_id": agent_id,
-                    "agentId": agent_id,
-                    "slot": slot,
-                }
-            )
-        except Exception as e:
-            print(f"Set AI agent failed: {e}")
-            return jsonify({"status": "failed", "message": str(e)}), 500
+        return update_device_id(self, "agent_id")

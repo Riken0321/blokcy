@@ -1,191 +1,136 @@
-[
-  {
-    "action_name": "\u521d\u59cb\u52a8\u4f5c",
-    "duration": 1.0,
-    "image_path": "action_groups\\\u521d\u59cb\u52a8\u4f5c.png",
-    "joint_angles": [
-      511,
-      380,
-      461,
-      501,
-      661,
-      593,
-      745,
-      417,
-      509,
-      591
-    ],
-    "switch_data": 1,
-    "sync": false,
-    "type": "motion",
-    "voice": ""
-  },
-  {
-    "action_name": "\u6b63\u53cd\u4e91\u624b\u62c91",
-    "duration": 1.0,
-    "image_path": "action_groups\\\u6b63\u53cd\u4e91\u624b\u62c91.png",
-    "joint_angles": [
-      649,
-      488,
-      227,
-      260,
-      660,
-      566,
-      745,
-      417,
-      509,
-      591
-    ],
-    "switch_data": 1,
-    "sync": false,
-    "type": "motion",
-    "voice": ""
-  },
-  {
-    "action_name": "\u6b63\u53cd\u4e91\u624b\u62c9\u5c712",
-    "duration": 1.0,
-    "image_path": "action_groups\\\u6b63\u53cd\u4e91\u624b\u62c9\u5c712.png",
-    "joint_angles": [
-      665,
-      380,
-      227,
-      435,
-      618,
-      811,
-      745,
-      417,
-      510,
-      591
-    ],
-    "switch_data": 1,
-    "sync": false,
-    "type": "motion",
-    "voice": ""
-  },
-  {
-    "action_name": "\u6b63\u53cd\u4e91\u624b\u62c9\u5c713",
-    "duration": 1.0,
-    "image_path": "action_groups\\\u6b63\u53cd\u4e91\u624b\u62c9\u5c713.png",
-    "joint_angles": [
-      773,
-      380,
-      503,
-      537,
-      595,
-      802,
-      745,
-      417,
-      510,
-      591
-    ],
-    "switch_data": 1,
-    "sync": false,
-    "type": "motion",
-    "voice": ""
-  },
-  {
-    "action_name": "\u6b63\u53cd\u4e91\u624b\u62c9\u5c712",
-    "duration": 1.0,
-    "image_path": "action_groups\\\u6b63\u53cd\u4e91\u624b\u62c9\u5c712.png",
-    "joint_angles": [
-      665,
-      380,
-      227,
-      435,
-      618,
-      811,
-      745,
-      417,
-      510,
-      591
-    ],
-    "switch_data": 1,
-    "sync": false,
-    "type": "motion",
-    "voice": ""
-  },
-  {
-    "action_name": "\u6b63\u53cd\u4e91\u624b\u62c91",
-    "duration": 1.0,
-    "image_path": "action_groups\\\u6b63\u53cd\u4e91\u624b\u62c91.png",
-    "joint_angles": [
-      649,
-      488,
-      227,
-      260,
-      660,
-      566,
-      745,
-      417,
-      509,
-      591
-    ],
-    "switch_data": 1,
-    "sync": false,
-    "type": "motion",
-    "voice": ""
-  },
-  {
-    "action_name": "\u6b63\u53cd\u4e91\u624b\u62c9\u5c712",
-    "duration": 1.0,
-    "image_path": "action_groups\\\u6b63\u53cd\u4e91\u624b\u62c9\u5c712.png",
-    "joint_angles": [
-      665,
-      380,
-      227,
-      435,
-      618,
-      811,
-      745,
-      417,
-      510,
-      591
-    ],
-    "switch_data": 1,
-    "sync": false,
-    "type": "motion",
-    "voice": ""
-  },
-  {
-    "action_name": "\u6b63\u53cd\u4e91\u624b\u62c9\u5c713",
-    "duration": 1.0,
-    "image_path": "action_groups\\\u6b63\u53cd\u4e91\u624b\u62c9\u5c713.png",
-    "joint_angles": [
-      773,
-      380,
-      503,
-      537,
-      595,
-      802,
-      745,
-      417,
-      510,
-      591
-    ],
-    "switch_data": 1,
-    "sync": false,
-    "type": "motion",
-    "voice": ""
-  },
-  {
-    "action_name": "\u521d\u59cb\u52a8\u4f5c",
-    "duration": 1.0,
-    "image_path": "action_groups\\\u521d\u59cb\u52a8\u4f5c.png",
-    "joint_angles": [
-      511,
-      380,
-      461,
-      501,
-      661,
-      593,
-      745,
-      417,
-      509,
-      591
-    ],
-    "switch_data": 1,
-    "sync": false,
-    "type": "motion",
-    "voice": ""
-  }
-]
+{
+  "_comment": "MagosAction V2 | UTF-8 | 0~5:右手、右臂、右肩、左手、左臂、左肩 | joint_angles:六个整数角度 -90~90°,0°为中位 | speed:10~1000 | emoji:0~7,null不改变 | 秒:先等start_delay_s,逐帧先表情再六轴,每帧等待0.3+gap_after_s,末帧含收尾【越界取最近端点 19 处】",
+  "version": 2,
+  "name": "正反云手拉山",
+  "joint_angles_unit": "signed_degree",
+  "servo_ids": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "music": "",
+  "start_delay_s": 0,
+  "frame_buffer_s": 0.3,
+  "frames": [
+    {
+      "joint_angles": [
+        -42,
+        -54,
+        -39,
+        -60,
+        -73,
+        -50
+      ],
+      "speed": 300,
+      "emoji": null,
+      "gap_after_s": 1.0
+    },
+    {
+      "joint_angles": [
+        -90,
+        -16,
+        -90,
+        -90,
+        -73,
+        -41
+      ],
+      "speed": 300,
+      "emoji": null,
+      "gap_after_s": 1.0
+    },
+    {
+      "joint_angles": [
+        -90,
+        -54,
+        -90,
+        -84,
+        -58,
+        -90
+      ],
+      "speed": 300,
+      "emoji": null,
+      "gap_after_s": 1.0
+    },
+    {
+      "joint_angles": [
+        -90,
+        -54,
+        -24,
+        -48,
+        -50,
+        -90
+      ],
+      "speed": 300,
+      "emoji": null,
+      "gap_after_s": 1.0
+    },
+    {
+      "joint_angles": [
+        -90,
+        -54,
+        -90,
+        -84,
+        -58,
+        -90
+      ],
+      "speed": 300,
+      "emoji": null,
+      "gap_after_s": 1.0
+    },
+    {
+      "joint_angles": [
+        -90,
+        -16,
+        -90,
+        -90,
+        -73,
+        -41
+      ],
+      "speed": 300,
+      "emoji": null,
+      "gap_after_s": 1.0
+    },
+    {
+      "joint_angles": [
+        -90,
+        -54,
+        -90,
+        -84,
+        -58,
+        -90
+      ],
+      "speed": 300,
+      "emoji": null,
+      "gap_after_s": 1.0
+    },
+    {
+      "joint_angles": [
+        -90,
+        -54,
+        -24,
+        -48,
+        -50,
+        -90
+      ],
+      "speed": 300,
+      "emoji": null,
+      "gap_after_s": 1.0
+    },
+    {
+      "joint_angles": [
+        -42,
+        -54,
+        -39,
+        -60,
+        -73,
+        -50
+      ],
+      "speed": 300,
+      "emoji": null,
+      "gap_after_s": 1.0
+    }
+  ]
+}

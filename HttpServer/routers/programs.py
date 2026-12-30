@@ -3,6 +3,8 @@
 from flask import jsonify, request
 
 from HttpServer.mylib import blockly_programs
+from HttpServer.handlers.preview_music import preview_music, preview_music_audio, preview_music_upload
+from HttpServer.handlers.story_export import story_export_api
 
 
 def blockly_program_list_api():
@@ -51,7 +53,42 @@ def blockly_program_file_api():
         return jsonify({"status": "failed", "message": str(exc)}), 500
 
 
+def register_platform_upload(app, server):
+    app.add_url_rule(
+        "/api/preview_music/upload", endpoint="preview_music_upload",
+        view_func=lambda: preview_music_upload(server), methods=["POST"],
+    )
+    app.add_url_rule(
+        "/api/cloud/book-lists",
+        endpoint="cloud_book_lists",
+        view_func=lambda: server.cloud_proxy("book_lists"),
+        methods=["GET"],
+    )
+    app.add_url_rule(
+        "/api/cloud/ebook/import-json",
+        endpoint="cloud_import_story",
+        view_func=lambda: server.cloud_proxy("import_story"),
+        methods=["POST"],
+    )
+
+
 def register(app, server):
+    # 暂停管理平台上传。恢复书单、原书导入和音乐上传时取消下一行注释。
+    # register_platform_upload(app, server)
+    app.add_url_rule(
+        "/api/preview_music", endpoint="preview_music",
+        view_func=lambda: preview_music(server), methods=["GET", "POST"],
+    )
+    app.add_url_rule(
+        "/api/preview_music/audio", endpoint="preview_music_audio",
+        view_func=lambda: preview_music_audio(server), methods=["GET"],
+    )
+    app.add_url_rule(
+        "/api/blockly_program/story_export",
+        endpoint="story_export",
+        view_func=lambda: story_export_api(server),
+        methods=["POST"],
+    )
     app.add_url_rule("/RunPythonCode", view_func=server.RunPythonCode, methods=["POST"])
     app.add_url_rule("/api/pause", view_func=server.pause_task, methods=["POST", "GET"])
     app.add_url_rule("/api/resume", view_func=server.resume_task, methods=["POST", "GET"])

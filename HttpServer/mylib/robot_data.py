@@ -5,6 +5,8 @@ class RobotData:
         self.num_servos = num_servos
         self._delta_accumulated_angle = [0.0] * num_servos
         self._last_position_raw = [None] * num_servos
+        # 工作台要保留六轴原值。动作检测仍按自己的限位和累计角度计算。
+        self._workbench_raw = [None] * 6
         self._last_position_angle = [0.0] * num_servos
         # 为每个舵机写死不同的原始数据范围
         # TODO:曾鴻亮
@@ -47,6 +49,8 @@ class RobotData:
             index = index
             if new_position is not None:  # 检查新位置是否有效
                 print(f"更新舵机 {index+1} 的位置为 {new_position}")
+                if 0 <= index < len(self._workbench_raw) and new_position != 0xFFFF:
+                    self._workbench_raw[index] = new_position
                 min_limit, max_limit = self.raw_limits[index]
                 clamped_position = max(min_limit, min(new_position, max_limit))
 
@@ -100,6 +104,11 @@ class RobotData:
                 deltas = self._delta_accumulated_angle[index]
                 self._delta_accumulated_angle[index] = 0.0  # 清空指定舵机的增量
         return deltas
+
+    def workbench_positions(self):
+        """Return a consistent snapshot without changing motion detection state."""
+        with self._lock:
+            return tuple(self._workbench_raw)
 
     def extractCurrent_rawPos(self, index=None):
         with self._lock:  # 使用锁确保线程安全

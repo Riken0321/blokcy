@@ -10,7 +10,7 @@ _REPO = Path(__file__).resolve().parents[1]
 if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 
-from HttpServer.mylib.BLE import BLEWorker  # noqa: E402
+from HttpServer.mylib.BLE import BLEController, BLEWorker  # noqa: E402
 from HttpServer.mylib.Magos import (  # noqa: E402
     TTS_MAX_UTF8,
     MagosRobot,
@@ -271,12 +271,17 @@ class WriteTtsGattPaceTests(unittest.TestCase):
         self._thread.join(timeout=2.0)
         self.loop.close()
 
-    def test_multi_chunk_awaits_pace_between_sends(self):
-        handle = MagicMock()
+    def make_handle(self, mtu):
+        with patch("HttpServer.mylib.BLE.MusicManager"):
+            handle = BLEController()
+        handle.is_connected = True
         handle.client = MagicMock()
-        handle.client.mtu_size = 23  # att_max = 20
-        handle.send_data = AsyncMock(return_value=None)
+        handle.client.mtu_size = mtu
+        handle.client.write_gatt_char = AsyncMock()
+        return handle
 
+    def test_multi_chunk_awaits_pace_between_sends(self):
+        handle = self.make_handle(23)
         worker = BLEWorker(handle, self.loop)
         worker.TTS_GATT_CHUNK_PACE_SEC = 0.01
 
@@ -285,22 +290,19 @@ class WriteTtsGattPaceTests(unittest.TestCase):
         with patch("HttpServer.mylib.BLE.asyncio.sleep", new_callable=AsyncMock) as sleep_mock:
             fut = worker.write_tts(payload)
             self.assertTrue(fut.result(timeout=5.0))
-            self.assertEqual(handle.send_data.await_count, 6)
+            self.assertEqual(handle.client.write_gatt_char.await_count, 6)
             self.assertEqual(sleep_mock.await_count, 5)
             for call in sleep_mock.await_args_list:
                 self.assertAlmostEqual(call.args[0], 0.01, places=3)
 
     def test_single_chunk_no_pace_sleep(self):
-        handle = MagicMock()
-        handle.client = MagicMock()
-        handle.client.mtu_size = 247  # att_max large enough for short frame
-        handle.send_data = AsyncMock(return_value=None)
+        handle = self.make_handle(247)
 
         worker = BLEWorker(handle, self.loop)
         with patch("HttpServer.mylib.BLE.asyncio.sleep", new_callable=AsyncMock) as sleep_mock:
             fut = worker.write_tts(b"hi")
             self.assertTrue(fut.result(timeout=5.0))
-            self.assertEqual(handle.send_data.await_count, 1)
+            self.assertEqual(handle.client.write_gatt_char.await_count, 1)
             sleep_mock.assert_not_awaited()
 
 

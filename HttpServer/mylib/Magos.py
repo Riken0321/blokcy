@@ -25,7 +25,6 @@ http_server_dir = os.path.dirname(current_dir)
 actions_group_path = os.path.join(http_server_dir, "actions_group")
 
 GLOBAL_SERVO_SPEED_UI_DEFAULT = 30
-MOTION_FRAME_SETTLE_SECONDS = 0.3
 MOTION_RESULT_TIMEOUT = 9.0  # Bound the wait for the queued GATT write.
 _global_servo_speed_ui = GLOBAL_SERVO_SPEED_UI_DEFAULT
 _global_servo_speed_lock = threading.Lock()
@@ -52,71 +51,11 @@ def servo_speed_actual_from_ui(value):
     return normalize_global_servo_speed_ui(value) * 10
 
 
-def resolve_action_speed(value=None):
-    """Resolve action JSON speed using UI-speed/actual-speed compatibility rules."""
-    if value is None or value == "":
-        return 300
-    if isinstance(value, bool):
-        raise ValueError("action speed must be numeric")
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError):
-        raise ValueError("action speed must be numeric")
-    if not math.isfinite(numeric):
-        raise ValueError("action speed must be finite")
-    if numeric <= 100:
-        ui_speed = max(1, min(100, int(math.floor(numeric + 0.5))))
-        return ui_speed * 10
-    return max(10, min(1000, int(math.floor(numeric + 0.5))))
-
-
-def normalize_action_start_delay(value=None):
-    """Validate the action-group pre-roll delay in seconds."""
-    if value is None or value == "":
-        return 0.0
-    if isinstance(value, bool):
-        raise ValueError("start_delay must be numeric")
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError):
-        raise ValueError("start_delay must be numeric")
-    if not math.isfinite(numeric) or not 0.0 <= numeric <= 120.0:
-        raise ValueError("start_delay must be between 0 and 120 seconds")
-    return numeric
-
-
-def parse_action_group_payload(payload):
-    """Return (start_delay, frames) for a legacy array or wrapped action group."""
-    if isinstance(payload, list):
-        return 0.0, payload
-    if isinstance(payload, dict):
-        frames = payload.get("frames")
-        if not isinstance(frames, list):
-            raise ValueError("action group frames must be a list")
-        return normalize_action_start_delay(payload.get("start_delay")), frames
-    raise ValueError("action group payload must be an array or object")
-
-
 def interpolate_servo_position(angle, calibration):
     minimum_angle_position, midpoint, maximum_angle_position = calibration
     if angle <= 90:
         return minimum_angle_position + (midpoint - minimum_angle_position) * (angle / 90)
     return midpoint + (maximum_angle_position - midpoint) * ((angle - 90) / 90)
-
-
-def normalize_action_emoji(value=None):
-    """Return an optional action-face id; missing/null/empty means unchanged."""
-    if value is None or value == "":
-        return None
-    if isinstance(value, bool):
-        raise ValueError("emoji must be an integer between 0 and 7")
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError):
-        raise ValueError("emoji must be an integer between 0 and 7")
-    if not math.isfinite(numeric) or not numeric.is_integer() or not 0 <= numeric <= 7:
-        raise ValueError("emoji must be an integer between 0 and 7")
-    return int(numeric)
 
 
 def set_global_servo_speed_ui(value):
@@ -811,10 +750,7 @@ class MagosRobot:
         try:
             with open(file_path, "r", encoding="utf-8-sig") as file:
                 payload = json.load(file)
-            group, _ = action_groups.normalize_payload(
-                payload, source=filename, calibration=self.ServerClamp,
-                default_speed=self.get_servo_speed_actual(), raw_output=True,
-            )
+            group = action_groups.validate_group(payload, filename)
         except (OSError, ValueError) as error:
             raise ble_angle.MotionProtocolError(f"机位 {self.slot_id} 无法读取动作 {filename}：{error}") from error
         self.play_action(group, ticket, source=filename)
@@ -881,7 +817,7 @@ class MagosRobot:
         self.BLE_worker.set_battery_update_pause(True)
         completed = False
         try:
-            self._wait_action_time(group["start_delay"])
+            self._wait_action_time(group["start_delay_s"])
             frames = group["frames"]
             for index, frame in enumerate(frames, 1):
                 if self.task_manager and not self.task_manager.check_status():
@@ -889,11 +825,11 @@ class MagosRobot:
                 self._check_motion_ticket(ticket)
                 speed = frame["speed"]
                 commands = []
-                for joint, raw in enumerate(frame["joint_angles"]):
+                for joint, raw in enumerate(action_groups.frame_positions(frame, self.ServerClamp)):
                     mapped = self.index_mapping.get(joint, joint)
-                    if raw is not None and self.working_servos[mapped]:
+                    if self.working_servos[mapped]:
                         commands.append((mapped + self.BLE_worker.DEV_SERVO_BASE, raw))
-                emoji = frame.get("emoji", group.get("default_emoji"))
+                emoji = frame["emoji"]
                 if emoji is not None:
                     self.BLE_worker.write_emoji(emoji, ticket=ticket)
                 print(
@@ -902,9 +838,9 @@ class MagosRobot:
                     flush=True,
                 )
                 written_at = self._send_raw_positions(commands, speed, ticket) if commands else None
-                wait = frame["duration"]
+                wait = group["frame_buffer_s"] + frame["gap_after_s"]
                 if written_at is not None:
-                    wait += MOTION_FRAME_SETTLE_SECONDS - (time.monotonic() - written_at)
+                    wait -= time.monotonic() - written_at
                 self._wait_action_time(max(0, wait))
             completed = True
         finally:
@@ -926,27 +862,6 @@ class MagosRobot:
 
     def test(self, index):
         print(index)
-
-    # 读取数据
-    def load_data(self, file_path):
-        """读取数据 file_path:目标地址"""
-        try:
-            data = []
-            with open(file_path, "r") as f:
-                actions_data = json.load(f)
-            for i, action_data in enumerate(actions_data):
-                # 鸿亮 ：只需要给item添加data，然后通过update_listitem即可完成添加字幕方法
-                # print(data)
-                temps = {
-                    "joint_angles": action_data["joint_angles"],
-                    "duration": action_data["duration"],
-                }
-                data.append(temps)
-            print("读取成功")
-            return data
-        except Exception as e:
-            print("读取失败", e)
-            return None
 
 
 if __name__ == "__main__":

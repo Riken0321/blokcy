@@ -1,9 +1,8 @@
 """Music, piano and voice playback, media controls and catalog queries."""
 
-import re
-
 from flask import jsonify, request
 
+from HttpServer.handlers.device_ids import update_device_id
 from HttpServer.handlers.music_transfer import MusicTransferHandlers
 from HttpServer.mylib import ble_notes
 from HttpServer.services import piano
@@ -46,75 +45,7 @@ class MusicHandlers(MusicManifest, MusicSync, MusicTransferHandlers):
         return response
 
     def set_voice_id(self):
-        try:
-            data = request.get_json(silent=True) or {}
-            voice_id = str(data.get("voice_id") or data.get("voiceId") or "").strip()
-            if not voice_id:
-                return jsonify({"status": "failed", "message": "Missing 'voice_id' parameter"}), 400
-            if len(voice_id.encode("utf-8")) > 64:
-                return jsonify({"status": "failed", "message": "voice_id too long (max 64 bytes)"}), 400
-            if not re.fullmatch(r"\d{19}", voice_id):
-                return (
-                    jsonify(
-                        {
-                            "status": "failed",
-                            "message": "Invalid voice_id (19 digits required)",
-                        }
-                    ),
-                    400,
-                )
-            raw_slot = data.get("slot") or data.get("Slot") or data.get("slot_id")
-            slot = self._normalize_robot_slot(raw_slot, "A") if raw_slot else "A"
-
-            mag = (self._magos_by_slot or {}).get(slot) if getattr(self, "_magos_by_slot", None) else None
-            if not mag:
-                mag = self.magos
-            if not mag:
-                return jsonify({"status": "failed", "message": "Magos not initialized"}), 500
-
-            worker = getattr(mag, "BLE_worker", None)
-            if not worker or not worker.is_connected():
-                return (
-                    jsonify(
-                        {
-                            "status": "failed",
-                            "code": "slot_not_connected",
-                            "message": f"Slot {slot} is not connected",
-                            "slot": slot,
-                        }
-                    ),
-                    409,
-                )
-
-            ok = bool(mag.set_voice_id(voice_id))
-            if ok and worker.ble_handle:
-                worker.ble_handle.voice_id = voice_id
-
-            if not ok:
-                return (
-                    jsonify(
-                        {
-                            "status": "failed",
-                            "message": "Failed to set voice ID",
-                            "slot": slot,
-                        }
-                    ),
-                    500,
-                )
-
-            return jsonify(
-                {
-                    "status": "success",
-                    "message": "Voice ID updated",
-                    "voice_id": voice_id,
-                    "voiceId": voice_id,
-                    "slot": slot,
-                    "ble_pending": False,
-                }
-            )
-        except Exception as e:
-            print(f"[set_voice_id] failed: {e}")
-            return jsonify({"status": "failed", "message": str(e)}), 500
+        return update_device_id(self, "voice_id")
 
     def set_speech_rate(self):
         try:

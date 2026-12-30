@@ -1,59 +1,16 @@
 """Blockly task execution, slot selection and input-key handling."""
 
-import inspect
 import re
-import threading
-import time
-from contextvars import copy_context
 
 from flask import jsonify, request
 
 from HttpServer.access_log import _access_logger
 from HttpServer.handlers.shortcuts import ShortcutHandlers
-from HttpServer.mylib import BLE, Magos, ble_angle, ble_notes
+from HttpServer.mylib import Magos
 from HttpServer.mylib.InputKeys import KeyPressTracker, normalize_input_key
+from HttpServer.services.program_runtime import ProgramRuntime, SlotMagosMap
 
-
-class SlotMagosMap:
-    """exec 环境中的 magos：按槽位下标访问，如 magos['A']。"""
-
-    __slots__ = ("_by",)
-
-    def __init__(self, magos_by_slot):
-        self._by = dict(magos_by_slot or {})
-
-    def __getitem__(self, key):
-        k = str(key).strip().upper()
-        if k not in self._by:
-            raise KeyError(k)
-        return self._by[k]
-
-    def _default_robot(self):
-        # 兼容旧代码：优先回退到 A 槽；若不存在则取第一个可用槽位
-        if "A" in self._by:
-            return self._by["A"]
-        for _, robot in self._by.items():
-            return robot
-        return None
-
-    def __getattr__(self, name):
-        # 兼容旧脚本：关节下标等类常量（LeftHand、Header…）来自 MagosRobot 类；方法绑定到默认槽位实例
-        MagosRobot = Magos.MagosRobot
-        robot = self._default_robot()
-        if hasattr(MagosRobot, name):
-            cls_attr = getattr(MagosRobot, name)
-            if isinstance(cls_attr, property):
-                if robot is None:
-                    raise AttributeError(f"'SlotMagosMap' object has no attribute '{name}'")
-                return getattr(robot, name)
-            if inspect.isroutine(cls_attr):
-                if robot is None:
-                    raise AttributeError(f"'SlotMagosMap' object has no attribute '{name}'")
-                return getattr(robot, name)
-            return cls_attr
-        if robot is not None and hasattr(robot, name):
-            return getattr(robot, name)
-        raise AttributeError(f"'SlotMagosMap' object has no attribute '{name}'")
+__all__ = ["ProgramHandlers", "SlotMagosMap"]
 
 
 class ProgramHandlers(ShortcutHandlers):
@@ -92,34 +49,30 @@ class ProgramHandlers(ShortcutHandlers):
         return normalize_input_key(payload.get("key"))
 
     def input_key_press(self):
-        key = self._input_key_from_request()
-        tracker = getattr(self, "input_key_tracker", None)
-        if not key:
-            return jsonify({"status": "failed", "message": "unsupported key"}), 400
-        if tracker is None:
-            return jsonify({"status": "failed", "message": "input tracker unavailable"}), 503
-        tracker.feed_key_press(key, source="dom")
-        return jsonify({"status": "accepted", "key": key})
+        return self._handle_input_key("press")
 
     def input_key_release(self):
-        key = self._input_key_from_request()
-        tracker = getattr(self, "input_key_tracker", None)
-        if not key:
-            return jsonify({"status": "failed", "message": "unsupported key"}), 400
-        if tracker is None:
-            return jsonify({"status": "failed", "message": "input tracker unavailable"}), 503
-        tracker.feed_key_release(key)
-        return jsonify({"status": "accepted", "key": key})
+        return self._handle_input_key("release")
 
     def input_key_clear(self):
+        return self._handle_input_key("clear")
+
+    def _handle_input_key(self, action: str):
         key = self._input_key_from_request()
-        tracker = getattr(self, "input_key_tracker", None)
         if not key:
-            return jsonify({"status": "failed", "message": "unsupported key"}), 400
+            return jsonify(status="failed", message="unsupported key"), 400
+        tracker = getattr(self, "input_key_tracker", None)
         if tracker is None:
-            return jsonify({"status": "failed", "message": "input key tracker unavailable"}), 503
-        tracker.clear_key(key)
-        return jsonify({"status": "accepted", "key": key})
+            message = "input key tracker unavailable" if action == "clear" else "input tracker unavailable"
+            return jsonify(status="failed", message=message), 503
+
+        if action == "press":
+            tracker.feed_key_press(key, source="dom")
+        elif action == "release":
+            tracker.feed_key_release(key)
+        elif action == "clear":
+            tracker.clear_key(key)
+        return jsonify(status="accepted", key=key)
 
     def _init_input_keys_runtime(self):
         self.input_key_tracker = KeyPressTracker(
@@ -131,12 +84,7 @@ class ProgramHandlers(ShortcutHandlers):
     def _extract_slots_from_execution_code(self, execution_code: str):
         code = str(execution_code or "")
         matches = re.findall(r"""magos\[\s*['"]([A-Za-z])['"]\s*\]""", code)
-        slots = []
-        for raw in matches:
-            slot = self._normalize_robot_slot(raw, "")
-            if slot and slot not in slots:
-                slots.append(slot)
-        return slots
+        return self._unique_robot_slots(matches)
 
     def _remap_slots_in_execution_code(self, execution_code: str, slot_map):
         code = str(execution_code or "")
@@ -156,6 +104,21 @@ class ProgramHandlers(ShortcutHandlers):
             code,
         )
 
+    def _program_robots(self, target_slots):
+        robots = getattr(self, "_magos_by_slot", {}) or {}
+        if not target_slots:
+            return robots
+        try:
+            allowed = {
+                self._normalize_robot_slot(slot, "")
+                for slot in target_slots if str(slot or "").strip()
+            }
+        except Exception:
+            return robots
+        if not allowed:
+            return robots
+        return {slot: robot for slot, robot in robots.items() if slot in allowed}
+
     def _build_python_task_runner(
         self,
         code: str,
@@ -165,181 +128,27 @@ class ProgramHandlers(ShortcutHandlers):
         slot_remap=None,
         execution_override_code: str = "",
     ):
-        execution_code = str(code or "")
-        execution_to_run = str(execution_override_code or "").strip()
-        if not execution_to_run:
-            execution_to_run = self._remap_slots_in_execution_code(
-                execution_code, slot_remap
+        execution = str(execution_override_code or "").strip()
+        if not execution:
+            execution = self._remap_slots_in_execution_code(str(code or ""), slot_remap)
+        root_id = str(root_shortcut_id or "").strip()
+
+        def program_end_all():
+            # Even a slot-limited shortcut can request a stop for the whole fleet.
+            return Magos.program_end_all(
+                getattr(self, "_magos_by_slot", {}) or {}, self.task_manager
             )
-        root_sid = str(root_shortcut_id or "").strip()
 
         def run_code():
-            output_lines = []
-            call_stack = []
-            if root_sid:
-                call_stack.append(root_sid)
-
-            def custom_print(*args, **kwargs):
-                sep = kwargs.get("sep", " ")
-                end = kwargs.get("end", "\n")
-                if not self.task_manager.check_status():
-                    raise SystemExit("Task stopped by user")
-                output_lines.append(sep.join(map(str, args)) + end)
-
-            class TimeWrapper:
-                def __init__(self, original_time, task_mgr):
-                    self._original_time = original_time
-                    self._task_mgr = task_mgr
-
-                def sleep(self, seconds):
-                    if not self._task_mgr.smart_sleep(seconds):
-                        raise SystemExit("Task stopped")
-
-                def __getattr__(self, name):
-                    return getattr(self._original_time, name)
-
-            magos_source = getattr(self, "_magos_by_slot", {}) or {}
-            if target_slots:
-                try:
-                    allowed = {
-                        self._normalize_robot_slot(s, "")
-                        for s in (target_slots or [])
-                        if str(s or "").strip()
-                    }
-                except Exception:
-                    allowed = set()
-                if allowed:
-                    magos_source = {
-                        k: v for k, v in magos_source.items() if k in allowed
-                    }
-
-            env = {
-                "__builtins__": __builtins__,
-                "print": custom_print,
-                "magos": SlotMagosMap(magos_source),
-                "time": TimeWrapper(time, self.task_manager),
-            }
-
-            input_tracker = getattr(self, "input_key_tracker", None)
-
-            def magos_key_pressed(key):
-                if input_tracker is None:
-                    return False
-                return input_tracker.pressed(key)
-
-            def magos_wait_key(key):
-                if input_tracker is None:
-                    return False
-                return input_tracker.wait(key)
-
-            env["magos_key_pressed"] = magos_key_pressed
-            env["magos_wait_key"] = magos_wait_key
-
-            def magos_parallel_wait_all(branch_functions):
-                if not isinstance(branch_functions, (list, tuple)):
-                    raise TypeError("magos_parallel_wait_all expects list/tuple")
-                task_mgr = self.task_manager
-                if not task_mgr.check_status():
-                    raise SystemExit("Task stopped by user")
-
-                errors = []
-                err_lock = threading.Lock()
-
-                class _ParallelBranchThread(threading.Thread):
-                    def __init__(self, idx, fn):
-                        super().__init__(daemon=True)
-                        self.idx = idx
-                        self.fn = fn
-                        self.context = copy_context()
-
-                    def run(self):
-                        self.context.run(self._run_branch)
-
-                    def _run_branch(self):
-                        if not task_mgr.check_status():
-                            return
-                        try:
-                            self.fn()
-                        except SystemExit as e:
-                            with err_lock:
-                                errors.append(("stopped", self.idx, e))
-                        except Exception as e:
-                            with err_lock:
-                                errors.append(("error", self.idx, e))
-
-                threads = []
-                for idx, fn in enumerate(branch_functions):
-                    if not callable(fn):
-                        raise TypeError(
-                            f"magos_parallel_wait_all branch {idx} is not callable"
-                        )
-                    threads.append(_ParallelBranchThread(idx, fn))
-
-                for t in threads:
-                    if not task_mgr.check_status():
-                        raise SystemExit("Task stopped by user")
-                    t.start()
-                for t in threads:
-                    t.join()
-
-                if errors:
-                    for kind, _idx, err in errors:
-                        if kind == "stopped":
-                            raise SystemExit(str(err) or "Task stopped by user")
-                    first = errors[0]
-                    if isinstance(first[2], (ble_angle.MotionProtocolError, ble_notes.NoteProtocolError)):
-                        raise first[2]
-                    raise RuntimeError(
-                        f"Parallel branch {first[1]} failed: {first[2]}"
-                    )
-                return True
-
-            def shortcut_action_start(shortcut_id):
-                sid = str(shortcut_id or "").strip()
-                if not sid:
-                    return
-                if not getattr(self, "shortcut_repo", None):
-                    raise RuntimeError("Shortcut runtime is not available")
-                if sid in call_stack:
-                    raise RuntimeError(f"Recursive shortcut action detected: {sid}")
-                if not self.task_manager.check_status():
-                    raise SystemExit("Task stopped by user")
-
-                nested = self.shortcut_repo.get_item(sid)
-                if not nested:
-                    raise RuntimeError(f"Shortcut action not found: {sid}")
-
-                call_stack.append(sid)
-                try:
-                    exec(nested.execution_code, env)
-                finally:
-                    call_stack.pop()
-
-            def program_end_all():
-                return Magos.program_end_all(
-                    getattr(self, "_magos_by_slot", {}) or {},
-                    self.task_manager,
-                )
-
-            env["shortcut_action_start"] = shortcut_action_start
-            env["magos_parallel_wait_all"] = magos_parallel_wait_all
-            env["program_end_all"] = program_end_all
-
-            workers = [getattr(robot, "BLE_worker", None) for robot in magos_source.values()]
-            tickets = {worker: worker.capture_write() for worker in workers if isinstance(worker, BLE.BLEWorker)}
-            context = BLE.program_write_tickets.set(tickets)
-            try:
-                exec(execution_to_run, env)
-            except SystemExit:
-                print(f"[{source}] code execution stopped by user")
-            except (ble_angle.MotionProtocolError, ble_notes.NoteProtocolError):
-                raise
-            except Exception as e:
-                print(f"[{source}] code execution error: {e}")
-            finally:
-                BLE.program_write_tickets.reset(context)
-
-            return "".join(output_lines)
+            runtime = ProgramRuntime(
+                self.task_manager,
+                self._program_robots(target_slots),
+                input_tracker=getattr(self, "input_key_tracker", None),
+                shortcut_repo=getattr(self, "shortcut_repo", None),
+                root_shortcut_id=root_id,
+                program_end_all=program_end_all,
+            )
+            return runtime.run(execution, source)
 
         return run_code
 

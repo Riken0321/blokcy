@@ -163,11 +163,7 @@ class MusicManifest:
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(normalized, f, ensure_ascii=False, indent=4)
             os.replace(tmp_path, data_json_path)
-            total_count = 0
-            try:
-                total_count = len(normalized.get("music_by_slot", {}).get("A", []))
-            except Exception:
-                total_count = 0
+            total_count = len(normalized["music"])
             print(f"[Music] Manifest saved: {data_json_path} (slotA={total_count})")
 
     def _remove_music_file_by_url(self, music_url: str):
@@ -176,13 +172,7 @@ class MusicManifest:
         filename = secure_filename(os.path.basename(str(music_url)))
         if not filename:
             return
-        file_path = os.path.join(self._music_static_dir(), filename)
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-                print(f"[Music] Removed file: {file_path}")
-            except Exception as e:
-                print(f"[Music] Failed removing file {file_path}: {e}")
+        self._remove_music_file_by_path(os.path.join(self._music_static_dir(), filename))
 
     def _remove_music_file_by_path(self, file_path: str):
         path = str(file_path or "").strip()
@@ -194,6 +184,53 @@ class MusicManifest:
                 print(f"[Music] Removed file: {path}")
             except Exception as e:
                 print(f"[Music] Failed removing file {path}: {e}")
+
+    def _music_delete_targets(self, data: dict) -> tuple[set[str], set[str]]:
+        """Accept both named songs and file URLs from older clients."""
+        names = [data.get("name")]
+        if isinstance(data.get("names"), list):
+            names.extend(data["names"])
+        normalized_names = {
+            self._normalize_music_name(name).lower() for name in names if isinstance(name, str)
+        }
+        normalized_names.discard("")
+
+        urls = set()
+        if isinstance(data.get("url"), str):
+            urls.add(data["url"].strip())
+        if isinstance(data.get("files_to_delete"), list):
+            urls.update(str(item).strip() for item in data["files_to_delete"])
+        urls.discard("")
+        return normalized_names, urls
+
+    def _partition_music_for_delete(self, music_list, names, urls):
+        """Keep the original manifest order, including duplicate entries."""
+        basenames = {secure_filename(os.path.basename(url)) for url in urls}
+        basenames.discard("")
+        kept, removed = [], []
+        for item in music_list:
+            if not isinstance(item, dict):
+                continue
+            name = self._normalize_music_name(str(item.get("name") or "")).lower()
+            url = str(item.get("url") or "").strip()
+            basename = secure_filename(os.path.basename(url))
+            if name in names or url in urls or basename in basenames:
+                removed.append(item)
+            else:
+                kept.append(item)
+        return kept, removed
+
+    def _device_delete_names(self, items) -> list[str]:
+        """Send one delete per name, retaining the first spelling on the device."""
+        names = {}
+        for item in items:
+            name = self._normalize_music_name(item.get("name"))
+            if not name:
+                filename = os.path.basename(str(item.get("url") or ""))
+                name = self._normalize_music_name(filename)
+            if name:
+                names.setdefault(name.lower(), name)
+        return list(names.values())
 
     def _find_music_index_by_name(self, music_list, target_name: str):
         target = self._normalize_music_name(target_name).lower()

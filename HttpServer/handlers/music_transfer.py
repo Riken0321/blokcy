@@ -10,6 +10,33 @@ from werkzeug.utils import secure_filename
 from HttpServer.mylib import MusicTransferManager
 
 
+def _dispatch_music_deletes(robot, names):
+    """Deletion is fire-and-forget. Record write errors without waiting for an ACK."""
+    sent, errors = [], []
+    for name in names:
+        try:
+            robot.delete_background_audio(name, wait_ack=False)
+            sent.append(name)
+        except Exception as exc:
+            errors.append({"name": name, "error": str(exc)})
+            print(f"[Music] Device delete dispatch failed for {name}: {exc}")
+    return sent, errors
+
+
+def _progress_percent(value) -> float:
+    try:
+        return max(0.0, min(100.0, float(value)))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _transfer_version(status) -> int:
+    try:
+        return int(status.get("music_version") or 0)
+    except Exception:
+        return 0
+
+
 class MusicTransferHandlers:
     """Music uploads, deletion and transfer progress over HTTP."""
 
@@ -35,7 +62,7 @@ class MusicTransferHandlers:
                 pass
         return None
 
-    def upload_music(self):
+    def _validate_music_upload(self):
         max_bytes = int(self.MAX_MUSIC_UPLOAD_BYTES)
         content_length = request.content_length
         if (
@@ -58,6 +85,14 @@ class MusicTransferHandlers:
         if file_size is not None and int(file_size) > max_bytes:
             return jsonify({"code": 413, "msg": "MP3 file must be <= 10MB"}), 413
 
+        return None
+
+    def upload_music(self):
+        error = self._validate_music_upload()
+        if error is not None:
+            return error
+
+        file = request.files["file"]
         slot = self._music_slot_from_request(default="A")
         requested_name = request.form.get("name", "")
         fallback_name = os.path.splitext(os.path.basename(file.filename))[0]
@@ -74,61 +109,42 @@ class MusicTransferHandlers:
         os.makedirs(music_folder, exist_ok=True)
         file.save(save_path)
 
-        new_music_entry = {
-            "name": music_name,
-            "url": f"./static/{unique_filename}",
-        }
-
+        entry = {"name": music_name, "url": f"./static/{unique_filename}"}
         try:
-            transfer_id = ""
-            stage = "queued"
-            device_message = "queued"
-            music_version = self._music_version()
-            remote_name = f"{music_name}.mp3"
-
-            ble_controller = self._ble_handles.get(slot) or self.BLE_Handle
-            transfer_id = self.music_transfer_manager.start_transfer(
-                file_path=save_path,
-                remote_name=remote_name,
-                ble_controller=ble_controller,
-                loop=self.loop,
-                postprocess_callback=self._music_upload_postprocess_callback,
-                postprocess_context={
-                    "slot": slot,
-                    "music_name": new_music_entry["name"],
-                    "music_url": new_music_entry["url"],
-                    "save_path": save_path,
-                },
-            )
-            transfer_status = self.music_transfer_manager.get_status(transfer_id)
-            if transfer_status:
-                stage = str(transfer_status.get("transfer_status") or "queued")
-                device_message = str(transfer_status.get("device_message") or "queued")
-                try:
-                    status_version = int(transfer_status.get("music_version") or 0)
-                    if status_version > 0:
-                        music_version = status_version
-                except Exception:
-                    pass
-
-            return jsonify(
-                {
-                    "code": 200,
-                    "msg": "Upload accepted",
-                    "slot": slot,
-                    "name": new_music_entry["name"],
-                    "url": new_music_entry["url"],
-                    "mode": "pending",
-                    "data": new_music_entry,
-                    "transfer_id": transfer_id,
-                    "stage": stage,
-                    "device_message": device_message,
-                    "music_version": music_version,
-                }
-            )
-        except Exception as e:
+            return jsonify(self._queue_music_upload(slot, entry, save_path))
+        except Exception as exc:
             self._remove_music_file_by_path(save_path)
-            return jsonify({"code": 500, "msg": f"Upload start failed: {str(e)}"}), 500
+            return jsonify(code=500, msg=f"Upload start failed: {exc}"), 500
+
+    def _queue_music_upload(self, slot: str, entry: dict, save_path: str) -> dict:
+        version = self._music_version()
+        transfer_id = self.music_transfer_manager.start_transfer(
+            file_path=save_path,
+            remote_name=f"{entry['name']}.mp3",
+            ble_controller=self._ble_handles.get(slot) or self.BLE_Handle,
+            loop=self.loop,
+            postprocess_callback=self._music_upload_postprocess_callback,
+            postprocess_context={
+                "slot": slot,
+                "music_name": entry["name"],
+                "music_url": entry["url"],
+                "save_path": save_path,
+            },
+        )
+        status = self.music_transfer_manager.get_status(transfer_id) or {}
+        status_version = _transfer_version(status)
+        return {
+            "code": 200,
+            "msg": "Upload accepted",
+            "slot": slot,
+            **entry,
+            "mode": "pending",
+            "data": entry,
+            "transfer_id": transfer_id,
+            "stage": str(status.get("transfer_status") or "queued"),
+            "device_message": str(status.get("device_message") or "queued"),
+            "music_version": status_version if status_version > 0 else version,
+        }
 
     def delete_music(self):
         try:
@@ -136,94 +152,22 @@ class MusicTransferHandlers:
             slot = self._music_slot_from_request(payload=data, default="A")
             mag = self._magos_by_slot.get(slot) or self.magos
 
-            raw_names = []
-            if isinstance(data.get("name"), str):
-                raw_names.append(data.get("name"))
-            if isinstance(data.get("names"), list):
-                raw_names.extend([item for item in data.get("names") if isinstance(item, str)])
-
-            target_name_keys = {
-                self._normalize_music_name(name).lower()
-                for name in raw_names
-                if self._normalize_music_name(name)
-            }
-
-            target_urls = set()
-            if isinstance(data.get("url"), str) and data.get("url").strip():
-                target_urls.add(data.get("url").strip())
-            if isinstance(data.get("files_to_delete"), list):
-                target_urls.update(
-                    str(item).strip()
-                    for item in data.get("files_to_delete")
-                    if str(item).strip()
-                )
-
-            if not target_name_keys and not target_urls:
-                return jsonify({"code": 400, "msg": "参数错误: 缺少 name/names/url/files_to_delete"}), 400
-
-            target_basenames = {secure_filename(os.path.basename(url)) for url in target_urls if url}
+            names, urls = self._music_delete_targets(data)
+            if not names and not urls:
+                return jsonify(code=400, msg="参数错误: 缺少 name/names/url/files_to_delete"), 400
 
             manifest = self._load_music_manifest()
             music_list = self._get_music_list_for_slot(manifest, slot)
-
-            kept = []
-            matched_items = []
-            for item in music_list:
-                if not isinstance(item, dict):
-                    continue
-                item_name = str(item.get("name") or "")
-                item_url = str(item.get("url") or "").strip()
-                item_key = self._normalize_music_name(item_name).lower()
-                item_base = secure_filename(os.path.basename(item_url))
-
-                matched = False
-                if item_key and item_key in target_name_keys:
-                    matched = True
-                elif item_url and item_url in target_urls:
-                    matched = True
-                elif item_base and item_base in target_basenames:
-                    matched = True
-
-                if matched:
-                    matched_items.append(item)
-                else:
-                    kept.append(item)
-
+            kept, matched_items = self._partition_music_for_delete(music_list, names, urls)
             if not matched_items:
-                return jsonify({"code": 404, "msg": "未找到要删除的歌曲"}), 404
+                return jsonify(code=404, msg="未找到要删除的歌曲"), 404
 
-            device_delete_names = []
-            seen_device_keys = set()
-            for item in matched_items:
-                item_name = self._normalize_music_name(item.get("name", ""))
-                if not item_name:
-                    item_url = str(item.get("url") or "")
-                    item_name = self._normalize_music_name(os.path.basename(item_url))
-                name_key = item_name.lower()
-                if not item_name or not name_key or name_key in seen_device_keys:
-                    continue
-                seen_device_keys.add(name_key)
-                device_delete_names.append(item_name)
+            device_names = self._device_delete_names(matched_items)
+            if not device_names:
+                return jsonify(code=400, msg="删除失败: 缺少有效歌曲名"), 400
 
-            if not device_delete_names:
-                return jsonify({"code": 400, "msg": "删除失败: 缺少有效歌曲名"}), 400
-
-            device_deleted = []
-            device_dispatch_errors = []
-
-            for music_name in device_delete_names:
-                try:
-                    # "发送即成功"策略：仅下发删除命令，不阻塞等待设备ACK。
-                    mag.delete_background_audio(music_name, wait_ack=False)
-                    device_deleted.append(music_name)
-                except Exception as device_exc:
-                    device_dispatch_errors.append(
-                        {"name": music_name, "error": str(device_exc)}
-                    )
-                    print(
-                        f"[Music] Device delete dispatch failed for {music_name}: {device_exc}"
-                    )
-
+            # The local catalog is updated even if an individual BLE command failed.
+            device_deleted, device_dispatch_errors = _dispatch_music_deletes(mag, device_names)
             manifest = self._set_music_list_for_slot(manifest, slot, kept)
             self._save_music_manifest(manifest)
 
@@ -239,7 +183,7 @@ class MusicTransferHandlers:
                     "removed_names": [str(item.get("name") or "") for item in matched_items],
                     "device_deleted": device_deleted,
                     "device_dispatch": "dispatch_error" if device_dispatch_errors else "sent",
-                    "failed_device_names": [str(item.get("name") or "") for item in device_dispatch_errors],
+                    "failed_device_names": [error["name"] for error in device_dispatch_errors],
                     "device_dispatch_errors": device_dispatch_errors,
                 }
             )
@@ -310,42 +254,20 @@ class MusicTransferHandlers:
             return "error"
         if value in {"transferring", "uploading"}:
             return "transferring"
-        if value in {"queued", "waiting"}:
-            return "queued"
-        if value in {"uploading_local"}:
-            return "uploading_local"
+        if value == "uploading_local":
+            return value
         return "queued"
 
     def _music_upload_payload_from_status(self, status):
         stage = self._normalize_music_upload_stage(status.get("transfer_status"))
 
-        try:
-            device_progress = float(status.get("progress", 0.0))
-        except (TypeError, ValueError):
-            device_progress = 0.0
-        device_progress = max(0.0, min(100.0, device_progress))
-
+        device_progress = _progress_percent(status.get("progress", 0.0))
         local_progress = 100.0
         if stage == "uploading_local":
-            try:
-                local_progress = float(status.get("local_progress", 0.0))
-            except (TypeError, ValueError):
-                local_progress = 0.0
-            local_progress = max(0.0, min(100.0, local_progress))
-
-        if stage == "done":
-            local_progress = 100.0
+            local_progress = _progress_percent(status.get("local_progress", 0.0))
+        elif stage == "done":
             device_progress = 100.0
-
-        overall_progress = (local_progress * 0.3) + (device_progress * 0.7)
-        overall_progress = max(0.0, min(100.0, overall_progress))
-        if stage == "done":
-            overall_progress = 100.0
-
-        try:
-            music_version = int(status.get("music_version") or 0)
-        except Exception:
-            music_version = 0
+        overall_progress = local_progress * 0.3 + device_progress * 0.7
 
         return {
             "transfer_id": str(status.get("transfer_id") or ""),
@@ -355,7 +277,7 @@ class MusicTransferHandlers:
             "overall_progress": round(overall_progress, 1),
             "message": str(status.get("device_message") or stage),
             "error": str(status.get("error") or ""),
-            "music_version": music_version,
+            "music_version": _transfer_version(status),
         }
 
     def music_upload_status(self, transfer_id):
